@@ -22,7 +22,15 @@ pub fn classify(
     paths: &BTreeSet<String>,
     largest_files: usize,
 ) -> Classification {
-    if signals.has_init && signals.files < (largest_files / 10).max(50) {
+    // Recovery/initramfs: init-bearing but tiny relative to the real root.
+    // The `< largest_files` guard means the biggest candidate is never called
+    // recovery — without it, a firmware whose entire rootfs is under the
+    // 50-file floor (only synthetic/degenerate images) would misclassify its
+    // own primary.
+    if signals.has_init
+        && signals.files < largest_files
+        && signals.files < (largest_files / 10).max(50)
+    {
         return Classification::Recovery;
     }
 
@@ -98,6 +106,23 @@ mod tests {
         // Floor of 50 when the largest is small.
         assert_eq!(
             classify(&signals(true, true, 20, 0, 49), &full, 100),
+            Classification::Recovery
+        );
+    }
+
+    #[test]
+    fn largest_candidate_is_never_recovery_even_when_tiny() {
+        // A degenerate all-tiny firmware: the biggest candidate equals
+        // largest_files, so despite being under the 50-file floor it must
+        // classify as primary, not recovery.
+        let full = paths(&["/bin/sh", "/etc/passwd", "/lib/libc.so.0"]);
+        assert_eq!(
+            classify(&signals(true, true, 20, 0, 21), &full, 21),
+            Classification::Primary
+        );
+        // A smaller sibling in the same tiny firmware is still recovery.
+        assert_eq!(
+            classify(&signals(true, true, 12, 0, 15), &full, 21),
             Classification::Recovery
         );
     }
