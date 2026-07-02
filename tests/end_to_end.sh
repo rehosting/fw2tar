@@ -354,10 +354,11 @@ download_file() {
 #     its A/B partition scheme carries two full root filesystems, exercising
 #     the secondary-filesystem output (issue #70) on real firmware. The
 #     download is shared with google_wifi via the common filename.
-#   - google_wifi_merge: the same image under --merge-secondaries. Its A/B
-#     root filesystems are near-identical twins, so this pins the dedup path:
-#     the duplicate collapses (no secondary copy) and the merged rootfs
-#     baseline stays equal to the primary's tree.
+#   - google_wifi_merge: the same image under --merge-secondaries. Its second
+#     candidate is the ChromeOS recovery initramfs (252 files vs the 3117-file
+#     root), so this pins the classification path: the candidate reports mark
+#     it `recovery`, the merge skips it with that reason, and the merged
+#     rootfs baseline stays equal to the primary's tree.
 FIRMWARE_TABLE=(
     "ax1800|ax1800_firmware.zip|AX1800|binwalk,unblob|||https://static.tp-link.com/upload/firmware/2023/202308/20230818/Archer%20AX1800(US)_V4.6_230725.zip"
     "rb750gr3|rb750gr3_firmware.npk|RB750Gr3|unblob|||https://download.mikrotik.com/routeros/7.14.3/routeros-7.14.3-mmips.npk"
