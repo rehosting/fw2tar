@@ -22,7 +22,7 @@ while [[ $# -gt 0 ]]; do
             echo "  --debug     Enable debug output"
             echo "  --help      Show this help message"
             echo "  firmware    Names to run (default: all). Known names:"
-            echo "              ax1800 rb750gr3 ax86u ac2600 linksys_ax3200"
+            echo "              ax1800 rb750gr3 ax86u ax86u_merge ac2600 linksys_ax3200"
             echo "              google_wifi google_wifi_multi google_wifi_merge tl_wr841n"
             echo "              openwrt_x86_64 rax54s rax54s_merge"
             exit 0
@@ -354,6 +354,11 @@ download_file() {
 #     its A/B partition scheme carries two full root filesystems, exercising
 #     the secondary-filesystem output (issue #70) on real firmware. The
 #     download is shared with google_wifi via the common filename.
+#   - ax86u_merge: RT-AX86U Pro under --merge-secondaries via unblob. Its
+#     second candidate is a root-like filesystem the primary never references
+#     (best mount guess /cifs1 at only ~30 confidence), so this is the
+#     real-firmware guard for the conservative-skip path: kept as a plain
+#     secondary, recorded skipped with a best-guess mount, NOT merged.
 #   - rax54s_merge: RAX54S under --merge-secondaries via unblob, which finds
 #     three candidate filesystems. Two are small /bootfs images the primary's
 #     rc scripts mount at the same point (mtd:bootfs -> /bootfs), so this is
@@ -369,6 +374,7 @@ FIRMWARE_TABLE=(
     "ax1800|ax1800_firmware.zip|AX1800|binwalk,unblob|||https://static.tp-link.com/upload/firmware/2023/202308/20230818/Archer%20AX1800(US)_V4.6_230725.zip"
     "rb750gr3|rb750gr3_firmware.npk|RB750Gr3|unblob|||https://download.mikrotik.com/routeros/7.14.3/routeros-7.14.3-mmips.npk"
     "ax86u|ax86u_firmware.zip|RT-AX86U Pro|binwalk,unblob|||https://dlcdnets.asus.com/pub/ASUS/wireless/RT-AX86U_Pro/FW_RT_AX86U_PRO_300610234312.zip?model=RT-AX86U%20Pro"
+    "ax86u_merge|ax86u_firmware.zip|RT-AX86U Pro (merge)|unblob|360|--merge-secondaries|https://dlcdnets.asus.com/pub/ASUS/wireless/RT-AX86U_Pro/FW_RT_AX86U_PRO_300610234312.zip?model=RT-AX86U%20Pro"
     "ac2600|dlink_ac2600_firmware.zip|D-Link AC2600|binwalk,unblob|||https://support.dlink.com/resource/PRODUCTS/DIR-882/REVA/DIR-882_REVA_FIRMWARE_v1.30B06.zip"
     "linksys_ax3200|linksys_ax3200.img|Linksys AX3200|unblob,binwalk|||https://downloads.linksys.com/support/assets/firmware/FW_E8450_1.1.01.272918_PROD_unsigned.img"
     "google_wifi|google_wifi.zip|Google WiFi|unblob,binwalk|360||https://dl.google.com/dl/edgedl/chromeos/recovery/chromeos_9334.41.3_gale_recovery_stable-channel_mp.bin.zip"
