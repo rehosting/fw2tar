@@ -59,7 +59,12 @@ fn secondary_descriptor(output_base: &Path, index: usize) -> SecondaryFilesystem
         .unwrap()
         .to_string_lossy()
         .into_owned();
-    SecondaryFilesystem { index, archive }
+    SecondaryFilesystem {
+        index,
+        archive,
+        mount: None,
+        classification: None,
+    }
 }
 
 pub fn main(args: args::Args) -> Result<(BestExtractor, PathBuf), Fw2tarError> {
