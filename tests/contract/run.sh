@@ -20,6 +20,13 @@
 #                           sidecar appear, the secondary merges at the
 #                           evidence-backed mount, and scenarios A-C prove
 #                           unflagged output is untouched
+#   [E] overlay-wins        a config-overlay secondary supersedes the primary
+#                           on colliding paths (device config over factory)
+#   [F] A/B twin dedup      byte-identical A/B partitions collapse: candidate
+#                           reported duplicate_of, no secondary copy, merged
+#                           == primary
+#   [G] orphan skip         a secondary with no mount evidence is NOT merged
+#                           (recorded skipped) but still kept as a secondary
 #
 # Fixtures are synthetic (behavior harness builders), so no network is needed.
 # Requires the TEST image (fixture builders included).
@@ -85,7 +92,7 @@ echo "[0] build synthetic fixtures (squashfs, two_squashfs_in_tar, opt_secondary
 if in_image '
         set -e
         python3 /tests/behavior/build_rootfs.py /work/rfs /work/expected.json >/dev/null
-        /tests/behavior/make_images.sh /work/rfs /work/fixtures squashfs two_squashfs_in_tar opt_secondary_in_tar >/dev/null
+        /tests/behavior/make_images.sh /work/rfs /work/fixtures squashfs two_squashfs_in_tar opt_secondary_in_tar overlay_secondary_in_tar ab_twin_in_tar orphan_secondary_in_tar >/dev/null
     '; then
     ok "fixtures built"
 else
@@ -226,6 +233,111 @@ if tar tzf "$WORK/d/out/fw.rootfs.tar.gz" 2>/dev/null | grep -q 'mydata/bin'; th
     bad "D: primary rootfs gained merged content — must stay untouched"
 else
     ok "D: primary rootfs unchanged by the merge"
+fi
+
+# manifest_field <sidecar.json> <python-expr on `m`> -> prints the value
+manifest_field() { python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); print('"$2"')' "$1"; }
+
+# ---------------------------------------------------------------------------
+echo "[E] --merge-secondaries overlay: device config supersedes the primary"
+# ---------------------------------------------------------------------------
+mkdir -p "$WORK/e/out"
+cp "$WORK/fixtures/rootfs.overlay_secondary_in_tar" "$WORK/e/fw.bin"
+if in_image '
+        set -e
+        fakeroot_fw2tar --extractors unblob --merge-secondaries --output /work/e/out/fw /work/e/fw.bin
+    ' > "$WORK/e/run.log" 2>&1; then
+    ok "E: fw2tar exited 0"
+else
+    bad "E: fw2tar failed" "$(tail -5 "$WORK/e/run.log")"
+fi
+E_SIDE="$WORK/e/out/fw.rootfs.tar.gz.manifest.json"
+# The overlay secondary is classified 'overlay' and mounts at / (root overlay).
+if [ "$(manifest_field "$E_SIDE" 'm["secondary_filesystems"][0].get("classification")')" = "overlay" ]; then
+    ok "E: secondary classified as overlay"
+else
+    bad "E: secondary not classified overlay" "$(manifest_field "$E_SIDE" 'm["secondary_filesystems"]')"
+fi
+# etc/passwd collides; on an overlay the SECONDARY wins.
+E_KEPT="$(manifest_field "$E_SIDE" 'next((c["kept"] for c in m["merge"]["collisions"] if c["path"].endswith("etc/passwd")), "none")')"
+if [ "$E_KEPT" = "secondary" ]; then
+    ok "E: etc/passwd collision resolved in favor of the overlay"
+else
+    bad "E: etc/passwd collision kept=$E_KEPT (expected secondary)"
+fi
+# And the merged tarball actually carries the overlay's admin line.
+if in_image 'tar xzOf /work/e/out/fw.merged.rootfs.tar.gz ./etc/passwd 2>/dev/null | grep -q "^admin:"'; then
+    ok "E: merged etc/passwd is the overlay's content"
+else
+    bad "E: merged etc/passwd is not the overlay's content"
+fi
+
+# ---------------------------------------------------------------------------
+echo "[F] --merge-secondaries dedup: identical A/B partitions collapse"
+# ---------------------------------------------------------------------------
+mkdir -p "$WORK/f/out"
+cp "$WORK/fixtures/rootfs.ab_twin_in_tar" "$WORK/f/fw.bin"
+if in_image '
+        set -e
+        fakeroot_fw2tar --extractors unblob --merge-secondaries --output /work/f/out/fw /work/f/fw.bin
+    ' > "$WORK/f/run.log" 2>&1; then
+    ok "F: fw2tar exited 0"
+else
+    bad "F: fw2tar failed" "$(tail -5 "$WORK/f/run.log")"
+fi
+# The twin collapses: no secondary copy, merged artifact still emitted.
+assert_listing "F" "$WORK/f/out" \
+    "fw.rootfs.tar.gz" \
+    "fw.rootfs.tar.gz.manifest.json" \
+    "fw.merged.rootfs.tar.gz" \
+    "fw.merged.rootfs.tar.gz.manifest.json" \
+    "fw.unblob.0.tar.gz" \
+    "fw.unblob.1.tar.gz"
+F_SIDE="$WORK/f/out/fw.rootfs.tar.gz.manifest.json"
+if python3 "$SCRIPT_DIR/check_contract.py" "$WORK/f/out/fw.rootfs.tar.gz" \
+        --extractors unblob --secondaries 0 --input "$WORK/f/fw.bin" --merged none; then
+    ok "F: twin collapsed (no secondary advertised, nothing merged)"
+else
+    bad "F: dedup contract violated"
+fi
+# A candidate report must record the duplicate relationship.
+if [ "$(manifest_field "$F_SIDE" 'sum(1 for c in m["candidates"] if c.get("duplicate_of") is not None)')" -ge 1 ]; then
+    ok "F: a candidate is reported as duplicate_of another"
+else
+    bad "F: no duplicate_of recorded in candidate reports"
+fi
+
+# ---------------------------------------------------------------------------
+echo "[G] --merge-secondaries conservatism: an orphan secondary is not merged"
+# ---------------------------------------------------------------------------
+mkdir -p "$WORK/g/out"
+cp "$WORK/fixtures/rootfs.orphan_secondary_in_tar" "$WORK/g/fw.bin"
+if in_image '
+        set -e
+        fakeroot_fw2tar --extractors unblob --merge-secondaries --output /work/g/out/fw /work/g/fw.bin
+    ' > "$WORK/g/run.log" 2>&1; then
+    ok "G: fw2tar exited 0"
+else
+    bad "G: fw2tar failed" "$(tail -5 "$WORK/g/run.log")"
+fi
+# Kept as a plain secondary, but NOT merged.
+if python3 "$SCRIPT_DIR/check_contract.py" "$WORK/g/out/fw.rootfs.tar.gz" \
+        --extractors unblob --secondaries 1 --input "$WORK/g/fw.bin" --merged none; then
+    ok "G: orphan kept as a secondary, nothing merged"
+else
+    bad "G: orphan-skip contract violated"
+fi
+G_SIDE="$WORK/g/out/fw.rootfs.tar.gz.manifest.json"
+if [ "$(manifest_field "$G_SIDE" 'len(m["merge"]["skipped"])')" -ge 1 ]; then
+    ok "G: skip recorded in the merge report"
+else
+    bad "G: no skipped entry recorded"
+fi
+# The orphan's content must NOT have leaked into the merged tree.
+if in_image 'tar tzf /work/g/out/fw.merged.rootfs.tar.gz 2>/dev/null | grep -q "orphan"'; then
+    bad "G: orphan content leaked into the merged rootfs"
+else
+    ok "G: merged rootfs excludes the un-mergeable orphan"
 fi
 
 # ---------------------------------------------------------------------------
