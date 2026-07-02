@@ -16,6 +16,10 @@
 #                           AND embedded gzip trailer) advertises them
 #   [C] default naming      no --output: single trailing extension stripped,
 #                           inner version dots preserved
+#   [D] --merge-secondaries flag-gated analysis: the merged artifact +
+#                           sidecar appear, the secondary merges at the
+#                           evidence-backed mount, and scenarios A-C prove
+#                           unflagged output is untouched
 #
 # Fixtures are synthetic (behavior harness builders), so no network is needed.
 # Requires the TEST image (fixture builders included).
@@ -77,11 +81,11 @@ assert_listing() {  # <label> <dir> <expected...>
 }
 
 # Build the canonical synthetic rootfs + the fixtures once.
-echo "[0] build synthetic fixtures (squashfs, two_squashfs_in_tar)"
+echo "[0] build synthetic fixtures (squashfs, two_squashfs_in_tar, opt_secondary_in_tar)"
 if in_image '
         set -e
         python3 /tests/behavior/build_rootfs.py /work/rfs /work/expected.json >/dev/null
-        /tests/behavior/make_images.sh /work/rfs /work/fixtures squashfs two_squashfs_in_tar >/dev/null
+        /tests/behavior/make_images.sh /work/rfs /work/fixtures squashfs two_squashfs_in_tar opt_secondary_in_tar >/dev/null
     '; then
     ok "fixtures built"
 else
@@ -175,6 +179,53 @@ if [ -e "$WORK/c/fw-v1.2.rootfs.tar.gz" ]; then
     bad "C: greedy extension strip regressed (fw-v1.2.rootfs.tar.gz exists)"
 else
     ok "C: no greedily-stripped output name"
+fi
+
+# ---------------------------------------------------------------------------
+echo "[D] --merge-secondaries: merged artifact, mount inference, reports"
+# ---------------------------------------------------------------------------
+mkdir -p "$WORK/d/out"
+cp "$WORK/fixtures/rootfs.opt_secondary_in_tar" "$WORK/d/fw.bin"
+if in_image '
+        set -e
+        fakeroot_fw2tar --extractors unblob --merge-secondaries --output /work/d/out/fw /work/d/fw.bin
+    ' > "$WORK/d/run.log" 2>&1; then
+    ok "D: fw2tar exited 0"
+else
+    bad "D: fw2tar failed" "$(tail -5 "$WORK/d/run.log")"
+fi
+assert_listing "D" "$WORK/d/out" \
+    "fw.rootfs.tar.gz" \
+    "fw.rootfs.tar.gz.manifest.json" \
+    "fw.1.rootfs.tar.gz" \
+    "fw.1.rootfs.tar.gz.manifest.json" \
+    "fw.merged.rootfs.tar.gz" \
+    "fw.merged.rootfs.tar.gz.manifest.json" \
+    "fw.unblob.0.tar.gz" \
+    "fw.unblob.1.tar.gz"
+if python3 "$SCRIPT_DIR/check_contract.py" "$WORK/d/out/fw.rootfs.tar.gz" \
+        --extractors unblob --secondaries 1 --input "$WORK/d/fw.bin" \
+        --merged /mydata; then
+    ok "D: merge contract holds (candidates, merge report, mount /mydata)"
+else
+    bad "D: merge contract violated"
+fi
+# The merged archive is the primary plus the app fs re-rooted at /mydata.
+if tar tzf "$WORK/d/out/fw.merged.rootfs.tar.gz" 2>/dev/null | grep -q '^\./mydata/bin/tool$'; then
+    ok "D: merged rootfs contains ./mydata/bin/tool"
+else
+    bad "D: merged rootfs missing ./mydata/bin/tool"
+fi
+if tar tzf "$WORK/d/out/fw.merged.rootfs.tar.gz" 2>/dev/null | grep -q '^\./sbin/init$'; then
+    ok "D: merged rootfs keeps the primary content (./sbin/init)"
+else
+    bad "D: merged rootfs missing primary content"
+fi
+# The primary itself is untouched by the merge: no /mydata content in it.
+if tar tzf "$WORK/d/out/fw.rootfs.tar.gz" 2>/dev/null | grep -q 'mydata/bin'; then
+    bad "D: primary rootfs gained merged content — must stay untouched"
+else
+    ok "D: primary rootfs unchanged by the merge"
 fi
 
 # ---------------------------------------------------------------------------

@@ -23,7 +23,7 @@ while [[ $# -gt 0 ]]; do
             echo "  --help      Show this help message"
             echo "  firmware    Names to run (default: all). Known names:"
             echo "              ax1800 rb750gr3 ax86u ac2600 linksys_ax3200"
-            echo "              google_wifi google_wifi_multi tl_wr841n"
+            echo "              google_wifi google_wifi_multi google_wifi_merge tl_wr841n"
             echo "              openwrt_x86_64 rax54s"
             exit 0
             ;;
@@ -140,9 +140,16 @@ test() {
 
     # Manifest contract on real firmware: the sidecar and the gzip-trailer copy
     # must exist, parse, match each other and the input hash, and every
-    # advertised secondary filesystem must resolve next to the primary.
+    # advertised secondary filesystem must resolve next to the primary. For
+    # --merge-secondaries runs, also require the merged artifact + reports
+    # ('any' mount: what merges is firmware-specific, the baselines pin it).
+    local contract_extra=()
+    if [[ " $EXTRA_FLAGS " == *" --merge-secondaries "* ]]; then
+        contract_extra=(--merged any)
+    fi
     if "$SCRIPT_DIR/contract/check_contract.py" "$ROOTFS" \
-            --extractors "$EXTRACTORS" --secondaries auto --input "$FIRMWARE_PATH"; then
+            --extractors "$EXTRACTORS" --secondaries auto --input "$FIRMWARE_PATH" \
+            ${contract_extra[@]+"${contract_extra[@]}"}; then
         echo -e "${GREEN}Manifest contract holds for ${FIRMWARE_NAME}.${END}"
     else
         echo -e "${RED}Manifest contract violated for ${FIRMWARE_NAME}.${END}"
@@ -180,6 +187,36 @@ for s in m.get("secondary_filesystems", []):
             failures=$((failures+1))
         fi
     done
+
+    # Baseline the merged rootfs on --merge-secondaries runs, same pattern as
+    # secondaries: tests/results/<name>.merged.json.{old,new}. This is what
+    # pins firmware-specific merge/dedup behavior (e.g. Google WiFi's A/B
+    # duplicate collapsing to a merged tree identical to the primary).
+    if [[ " $EXTRA_FLAGS " == *" --merge-secondaries "* ]]; then
+        local merged_tgz merged_old merged_new
+        merged_tgz="${ROOTFS%.rootfs.tar.gz}.merged.rootfs.tar.gz"
+        merged_old="$SCRIPT_DIR/results/${FIRMWARE_BASENAME}.merged.json.old"
+        merged_new="$SCRIPT_DIR/results/${FIRMWARE_BASENAME}.merged.json.new"
+        if ! [ -f "$merged_tgz" ]; then
+            echo -e "${RED}No merged rootfs produced for ${FIRMWARE_NAME}.${END}"
+            failures=$((failures+1))
+        else
+            "$SCRIPT_DIR/tar_to_json.py" "$merged_tgz" > "$merged_new"
+            if [[ "$UPDATE_MODE" == "true" ]]; then
+                cp "$merged_new" "$merged_old"
+                echo -e "${GREEN}✓ Updated merged baseline for ${FIRMWARE_NAME}: $merged_old${END}"
+            elif ! [ -f "$merged_old" ]; then
+                echo -e "${RED}No merged baseline for ${FIRMWARE_NAME}.${END} Run with --update to create $merged_old"
+                failures=$((failures+1))
+            elif "$SCRIPT_DIR/compare_json.py" "$merged_old" "$merged_new" --exclude '\.extracted($|/)' \
+                    "${CRITICAL_PATTERNS[@]}" --verbose; then
+                echo -e "${GREEN}Merged rootfs contents match for ${FIRMWARE_NAME}.${END}"
+            else
+                echo -e "${RED}Merged rootfs for ${FIRMWARE_NAME} does not match.${END} To approve changes replace ${merged_old} with ${merged_new}"
+                failures=$((failures+1))
+            fi
+        fi
+    fi
 }
 
 # Test function that uses default output naming (no --output flag)
@@ -317,6 +354,10 @@ download_file() {
 #     its A/B partition scheme carries two full root filesystems, exercising
 #     the secondary-filesystem output (issue #70) on real firmware. The
 #     download is shared with google_wifi via the common filename.
+#   - google_wifi_merge: the same image under --merge-secondaries. Its A/B
+#     root filesystems are near-identical twins, so this pins the dedup path:
+#     the duplicate collapses (no secondary copy) and the merged rootfs
+#     baseline stays equal to the primary's tree.
 FIRMWARE_TABLE=(
     "ax1800|ax1800_firmware.zip|AX1800|binwalk,unblob|||https://static.tp-link.com/upload/firmware/2023/202308/20230818/Archer%20AX1800(US)_V4.6_230725.zip"
     "rb750gr3|rb750gr3_firmware.npk|RB750Gr3|unblob|||https://download.mikrotik.com/routeros/7.14.3/routeros-7.14.3-mmips.npk"
@@ -325,6 +366,7 @@ FIRMWARE_TABLE=(
     "linksys_ax3200|linksys_ax3200.img|Linksys AX3200|unblob,binwalk|||https://downloads.linksys.com/support/assets/firmware/FW_E8450_1.1.01.272918_PROD_unsigned.img"
     "google_wifi|google_wifi.zip|Google WiFi|unblob,binwalk|360||https://dl.google.com/dl/edgedl/chromeos/recovery/chromeos_9334.41.3_gale_recovery_stable-channel_mp.bin.zip"
     "google_wifi_multi|google_wifi.zip|Google WiFi (multi-fs)|unblob|360|--primary-limit 2|https://dl.google.com/dl/edgedl/chromeos/recovery/chromeos_9334.41.3_gale_recovery_stable-channel_mp.bin.zip"
+    "google_wifi_merge|google_wifi.zip|Google WiFi (merge)|unblob|360|--merge-secondaries|https://dl.google.com/dl/edgedl/chromeos/recovery/chromeos_9334.41.3_gale_recovery_stable-channel_mp.bin.zip"
     "tl_wr841n|tl_wr841n.zip|TL-WR841N|unblob,binwalk|||https://static.tp-link.com/2018/201804/20180403/TL-WR841N(EU)_V14_180319.zip"
     "openwrt_x86_64|openwrt_x86_64_ext4.img.gz|OpenWrt x86-64 ext4|unblob|||https://downloads.openwrt.org/releases/23.05.5/targets/x86/64/openwrt-23.05.5-x86-64-generic-ext4-combined.img.gz"
     "rax54s|RAX54Sv2-V1.1.4.28.zip|RAX54S|binwalk|||https://www.downloads.netgear.com/files/GDC/RAX54S/RAX54Sv2-V1.1.4.28.zip"
