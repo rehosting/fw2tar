@@ -6,9 +6,13 @@ pub mod extractors;
 pub mod merge;
 pub mod metadata;
 
+use analysis::mounts::MOUNT_CONFIDENCE_THRESHOLD;
 use analysis::{extract_and_process, extractor_log_path, ExtractionResult};
 pub use error::Fw2tarError;
-use metadata::{Manifest, Metadata, SecondaryFilesystem};
+use metadata::{
+    CandidateReport, Classification, Manifest, Metadata, MergeReport, MergedSecondary,
+    SecondaryFilesystem, SkippedSecondary,
+};
 
 use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
@@ -48,6 +52,14 @@ fn rootfs_archive_path(output_base: &Path) -> PathBuf {
 fn secondary_archive_path(output_base: &Path, index: usize) -> PathBuf {
     let file_name = output_base.file_name().unwrap().to_string_lossy();
     output_base.with_file_name(format!("{file_name}.{index}.rootfs.tar.gz"))
+}
+
+/// Path for the `--merge-secondaries` union artifact:
+/// `<base>.merged.rootfs.tar.gz`, next to the primary. String append, so
+/// dotted version segments survive (same contract as `rootfs_archive_path`).
+fn merged_archive_path(output_base: &Path) -> PathBuf {
+    let file_name = output_base.file_name().unwrap().to_string_lossy();
+    output_base.with_file_name(format!("{file_name}.merged.rootfs.tar.gz"))
 }
 
 /// Manifest descriptor for the secondary filesystem at `index`: its archive
@@ -126,6 +138,7 @@ pub fn main(args: args::Args) -> Result<(BestExtractor, PathBuf), Fw2tarError> {
                     args.scratch_dir.as_deref(),
                     args.loud,
                     args.primary_limit,
+                    args.merge_secondaries,
                     &results,
                     &metadata,
                 ) {
@@ -167,6 +180,129 @@ pub fn main(args: args::Args) -> Result<(BestExtractor, PathBuf), Fw2tarError> {
     fs::copy(&best_result.path, &selected_output_path)
         .map_err(|e| Fw2tarError::OutputWrite(selected_output_path.clone(), e))?;
 
+    // --merge-secondaries: analyze the winning extractor's full candidate set
+    // (dedup, classification, explainable reports, mount inference) before the
+    // secondary copies, so duplicates are dropped and descriptors carry their
+    // inferred mounts.
+    struct MergeAnalysis {
+        duplicate_of: Vec<Option<usize>>,
+        classifications: Vec<Classification>,
+        reports: Vec<CandidateReport>,
+        merge_inputs: Vec<merge::MergeInput>,
+        merged_entries: Vec<MergedSecondary>,
+        skipped: Vec<SkippedSecondary>,
+        mounts_by_index: std::collections::BTreeMap<usize, String>,
+    }
+
+    let merge_analysis: Option<MergeAnalysis> = if args.merge_secondaries {
+        let mut winner: Vec<&ExtractionResult> = results
+            .iter()
+            .filter(|res| res.extractor == winning_extractor)
+            .collect();
+        winner.sort_by_key(|res| res.index);
+
+        let raws: Vec<_> = winner
+            .iter()
+            .map(|res| {
+                res.signals
+                    .clone()
+                    .expect("signals are collected under --merge-secondaries")
+            })
+            .collect();
+        let largest_files = raws.iter().map(|r| r.signals.files).max().unwrap_or(0);
+        let classifications: Vec<Classification> = raws
+            .iter()
+            .map(|r| analysis::classify::classify(&r.signals, &r.paths, largest_files))
+            .collect();
+        let duplicate_of = analysis::dedup::dedup(&raws);
+
+        let reports = winner
+            .iter()
+            .enumerate()
+            .map(|(i, res)| CandidateReport {
+                extractor: res.extractor.to_string(),
+                index: res.index,
+                score: analysis::scoring::score(&raws[i].signals, classifications[i]),
+                classification: classifications[i],
+                duplicate_of: duplicate_of[i].map(|keeper| winner[keeper].index),
+                signals: raws[i].signals.clone(),
+            })
+            .collect();
+
+        let mut merge_inputs = Vec::new();
+        let mut merged_entries = Vec::new();
+        let mut skipped = Vec::new();
+        let mut mounts_by_index = std::collections::BTreeMap::new();
+        for (i, res) in winner.iter().enumerate().skip(1) {
+            if duplicate_of[i].is_some() {
+                eprintln!(
+                    "fw2tar: candidate #{idx} is a duplicate of #{keeper}; dropping it",
+                    idx = res.index,
+                    keeper = winner[duplicate_of[i].unwrap()].index,
+                );
+                continue;
+            }
+            if classifications[i] == Classification::Recovery {
+                skipped.push(SkippedSecondary {
+                    index: res.index,
+                    reason: "recovery/initramfs image".into(),
+                    best_guess_mount: None,
+                    confidence: 0,
+                });
+                continue;
+            }
+            let scores = analysis::mounts::score_mounts(&raws[0], &raws[i], classifications[i]);
+            let Some(best) = scores.first() else { continue };
+            if best.confidence >= MOUNT_CONFIDENCE_THRESHOLD {
+                eprintln!(
+                    "fw2tar: merging secondary #{idx} at {mount} (confidence {conf})",
+                    idx = res.index,
+                    mount = best.mount,
+                    conf = best.confidence,
+                );
+                mounts_by_index.insert(res.index, best.mount.clone());
+                merge_inputs.push(merge::MergeInput {
+                    archive: res.path.clone(),
+                    index: res.index,
+                    mount: best.mount.clone(),
+                    overlay: classifications[i] == Classification::Overlay,
+                });
+                merged_entries.push(MergedSecondary {
+                    index: res.index,
+                    mount: best.mount.clone(),
+                    confidence: best.confidence,
+                    evidence: best.evidence.clone(),
+                });
+            } else {
+                eprintln!(
+                    "fw2tar: not merging secondary #{idx}: best mount guess {mount} below confidence threshold ({conf} < {thr})",
+                    idx = res.index,
+                    mount = best.mount,
+                    conf = best.confidence,
+                    thr = MOUNT_CONFIDENCE_THRESHOLD,
+                );
+                skipped.push(SkippedSecondary {
+                    index: res.index,
+                    reason: "mount inference below confidence threshold".into(),
+                    best_guess_mount: Some(best.mount.clone()),
+                    confidence: best.confidence,
+                });
+            }
+        }
+
+        Some(MergeAnalysis {
+            duplicate_of,
+            classifications,
+            reports,
+            merge_inputs,
+            merged_entries,
+            skipped,
+            mounts_by_index,
+        })
+    } else {
+        None
+    };
+
     // Secondary filesystems (index >= 1) from the SAME winning extractor: when
     // `--primary-limit` is raised, some firmware splits its rootfs across several
     // images (e.g. a main image plus an `/opt` image). Copy those to
@@ -180,6 +316,12 @@ pub fn main(args: args::Args) -> Result<(BestExtractor, PathBuf), Fw2tarError> {
         .iter()
         .filter(|res| res.extractor == winning_extractor && res.index >= 1)
     {
+        // Under --merge-secondaries, collapsed duplicates get no copy.
+        if let Some(ma) = &merge_analysis {
+            if ma.duplicate_of.get(sec.index).copied().flatten().is_some() {
+                continue;
+            }
+        }
         let sec_path = secondary_archive_path(&output, sec.index);
         match fs::copy(&sec.path, &sec_path) {
             Ok(_) => {
@@ -189,7 +331,12 @@ pub fn main(args: args::Args) -> Result<(BestExtractor, PathBuf), Fw2tarError> {
                     extractor = winning_extractor,
                     path = sec_path,
                 );
-                secondary_filesystems.push(secondary_descriptor(&output, sec.index));
+                let mut descriptor = secondary_descriptor(&output, sec.index);
+                if let Some(ma) = &merge_analysis {
+                    descriptor.mount = ma.mounts_by_index.get(&sec.index).cloned();
+                    descriptor.classification = ma.classifications.get(sec.index).copied();
+                }
+                secondary_filesystems.push(descriptor);
                 secondary_sidecars.push((sec.manifest.clone(), sec_path));
             }
             Err(e) => log::warn!("failed to keep secondary filesystem {:?}: {e}", sec.path),
@@ -201,6 +348,42 @@ pub fn main(args: args::Args) -> Result<(BestExtractor, PathBuf), Fw2tarError> {
     // above so it only lists filesystems that actually landed on disk.
     let mut primary_manifest = best_result.manifest.clone();
     primary_manifest.secondary_filesystems = secondary_filesystems;
+
+    // --merge-secondaries: emit the union artifact and mirror the candidate
+    // reports + merge report onto the primary manifest. The merged archive is
+    // written even when nothing merges (all duplicates / below threshold): it
+    // is then the primary's content with a self-describing manifest, and the
+    // report says why nothing was added.
+    if let Some(ma) = merge_analysis {
+        let merged_path = merged_archive_path(&output);
+        let mut merged_manifest = primary_manifest.clone();
+        merged_manifest.candidates = ma.reports.clone();
+        let report = MergeReport {
+            archive: String::new(), // filled by write_merged
+            merged: ma.merged_entries,
+            skipped: ma.skipped,
+            collisions: Vec::new(), // filled by write_merged
+        };
+        match merge::write_merged(
+            &best_result.path,
+            &ma.merge_inputs,
+            &merged_path,
+            merged_manifest,
+            report,
+        ) {
+            Ok(final_manifest) => {
+                eprintln!(
+                    "fw2tar: merged rootfs ({n} secondary filesystem(s)) at {merged_path:?}",
+                    n = final_manifest.merge.as_ref().map_or(0, |r| r.merged.len()),
+                );
+                write_manifest_sidecar(&final_manifest, &merged_path);
+                primary_manifest.merge = final_manifest.merge;
+            }
+            Err(e) => log::warn!("failed to write merged rootfs {merged_path:?}: {e}"),
+        }
+        primary_manifest.candidates = ma.reports;
+    }
+
     write_manifest_sidecar(&primary_manifest, &selected_output_path);
 
     // The primary was copied from the winning candidate, so its embedded trailer
@@ -209,7 +392,10 @@ pub fn main(args: args::Args) -> Result<(BestExtractor, PathBuf), Fw2tarError> {
     // diverge — the manifest is the same whether a consumer reads it from the
     // gzip trailer or the sidecar. No-op when there are no secondaries (the copy
     // already matches).
-    if !primary_manifest.secondary_filesystems.is_empty() {
+    if !primary_manifest.secondary_filesystems.is_empty()
+        || !primary_manifest.candidates.is_empty()
+        || primary_manifest.merge.is_some()
+    {
         if let Err(e) = archive::append_manifest_trailer(&selected_output_path, &primary_manifest) {
             log::warn!("failed to reconcile primary manifest trailer: {e}");
         }

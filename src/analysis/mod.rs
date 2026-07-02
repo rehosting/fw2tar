@@ -19,6 +19,12 @@ use crate::archive::tar_fs;
 use crate::extractors::{ExtractError, Extractor};
 use crate::metadata::{Manifest, Metadata};
 use find_linux_filesystems::find_linux_filesystems;
+use signals::RawSignals;
+
+/// Safety cap on per-extractor candidates analyzed under
+/// `--merge-secondaries` (which needs to see them all, not just
+/// `--primary-limit`'s worth).
+pub const MAX_MERGE_CANDIDATES: usize = 32;
 
 #[derive(Debug, Clone)]
 pub struct ExtractionResult {
@@ -34,6 +40,9 @@ pub struct ExtractionResult {
     /// extractor, stripped device nodes). Re-emitted as the sidecar for the
     /// winning result.
     pub manifest: Manifest,
+    /// Candidate signals collected while the extracted tree was still on
+    /// disk. Present only under `--merge-secondaries`.
+    pub signals: Option<RawSignals>,
 }
 
 #[derive(Error, Debug)]
@@ -61,6 +70,7 @@ pub fn extract_and_process(
     scratch_dir: Option<&Path>,
     verbose: bool,
     primary_limit: usize,
+    merge_secondaries: bool,
     results: &Mutex<Vec<ExtractionResult>>,
     metadata: &Metadata,
 ) -> Result<(), ExtractProcessError> {
@@ -87,7 +97,7 @@ pub fn extract_and_process(
     let elapsed = start_time.elapsed().as_secs_f32();
     log::info!("{extractor_name} took {elapsed:.2} seconds");
 
-    let rootfs_choices = find_linux_filesystems(extract_dir, None, extractor_name);
+    let mut rootfs_choices = find_linux_filesystems(extract_dir, None, extractor_name);
 
     if rootfs_choices.is_empty() {
         eprintln!("fw2tar:   {extractor_name} finished in {elapsed:.1}s — no Linux filesystem found");
@@ -100,11 +110,25 @@ pub fn extract_and_process(
         n = rootfs_choices.len()
     );
 
+    // Under --merge-secondaries: collect signals while the trees are on
+    // disk, replace the legacy ranking with the explainable score, and keep
+    // every candidate (up to a safety cap) so the merge phase sees them all.
+    let (effective_limit, mut candidate_signals): (usize, Vec<Option<RawSignals>>) =
+        if merge_secondaries {
+            let raws = rank_candidates(&mut rootfs_choices, extract_dir);
+            (
+                primary_limit.max(MAX_MERGE_CANDIDATES),
+                raws.into_iter().map(Some).collect(),
+            )
+        } else {
+            (primary_limit, vec![None; rootfs_choices.len()])
+        };
+
     for (i, fs) in rootfs_choices.iter().enumerate() {
-        if i >= primary_limit {
+        if i >= effective_limit {
             eprintln!(
                 "fw2tar:   {extractor_name}: skipping {n} more filesystem(s); raise --primary-limit if files are missing",
-                n = rootfs_choices.len() - primary_limit
+                n = rootfs_choices.len() - effective_limit
             );
             break;
         }
@@ -129,12 +153,68 @@ pub fn extract_and_process(
             file_node_count,
             path: tar_path,
             manifest,
+            signals: candidate_signals[i].take(),
         });
     }
 
     drop(temp_dir);
 
     Ok(())
+}
+
+/// `--merge-secondaries` ranking: collect signals per candidate, fill in
+/// cross-candidate `unique_executables`, and re-sort by the explainable
+/// score. Ties break by (executables, size, files) desc then the
+/// deterministic extract-root-relative path. Returns signals aligned with
+/// the re-sorted `rootfs_choices`.
+fn rank_candidates(
+    rootfs_choices: &mut Vec<find_linux_filesystems::PrimaryFilesystem>,
+    extract_dir: &Path,
+) -> Vec<RawSignals> {
+    let mut raws: Vec<RawSignals> = rootfs_choices
+        .iter()
+        .map(|fs| signals::collect_signals(&fs.path, extract_dir, fs.key_file_count))
+        .collect();
+
+    for i in 0..raws.len() {
+        let unique = raws[i]
+            .executables
+            .iter()
+            .filter(|exec| {
+                raws.iter()
+                    .enumerate()
+                    .all(|(j, other)| j == i || !other.executables.contains(*exec))
+            })
+            .count();
+        raws[i].signals.unique_executables = unique;
+    }
+
+    let largest_files = raws.iter().map(|r| r.signals.files).max().unwrap_or(0);
+    let mut order: Vec<usize> = (0..raws.len()).collect();
+    order.sort_by(|&a, &b| {
+        let key = |i: usize| {
+            let r = &raws[i];
+            let class = classify::classify(&r.signals, &r.paths, largest_files);
+            (
+                scoring::score(&r.signals, class),
+                r.signals.executables,
+                r.signals.size,
+                r.signals.files,
+            )
+        };
+        key(b)
+            .cmp(&key(a))
+            .then_with(|| raws[a].rel_root.cmp(&raws[b].rel_root))
+    });
+
+    let mut sorted_choices = Vec::with_capacity(order.len());
+    let mut sorted_raws = Vec::with_capacity(order.len());
+    for &i in &order {
+        sorted_choices.push(rootfs_choices[i].clone());
+        sorted_raws.push(raws[i].clone());
+    }
+    *rootfs_choices = sorted_choices;
+    sorted_raws
 }
 
 /// Per-extractor log file path next to the output base: `<base>.<extractor>.log`.
