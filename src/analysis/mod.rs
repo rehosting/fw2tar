@@ -11,6 +11,7 @@ pub mod classify;
 pub mod dedup;
 pub mod directory_executables;
 pub mod find_linux_filesystems;
+pub mod mounts;
 pub mod scoring;
 pub mod signals;
 
