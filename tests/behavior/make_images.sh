@@ -281,6 +281,87 @@ build_orphan_secondary_in_tar() {  # a secondary with NO mount evidence
     echo "built $OUT/rootfs.orphan_secondary_in_tar"
 }
 
+build_recovery_secondary_in_tar() {  # primary + a tiny init-bearing recovery fs
+    # Exercises --merge-secondaries recovery classification end to end: the
+    # secondary is init-bearing (looks bootable) but tiny relative to the
+    # primary, so it must classify `recovery` and be SKIPPED with that reason —
+    # never merged, and never chosen as primary. Mirrors real ChromeOS/A-B
+    # recovery images. Used by tests/contract/run.sh.
+    rm -f "$OUT/rootfs.recovery_secondary_in_tar"
+    local stage="$TMP/recovery_secondary_in_tar"
+    rm -rf "$stage"; mkdir -p "$stage"
+
+    # Bulk the primary up well past the recovery file-count floor so it is
+    # unambiguously the real root.
+    local prim="$TMP/recovery_primary"
+    rm -rf "$prim"; cp -a "$ROOT" "$prim"
+    mkdir -p "$prim/usr/lib"
+    for i in $(seq 0 79); do
+        printf 'data %s\n' "$i" > "$prim/usr/lib/asset$i.dat"
+    done
+    mksquashfs "$prim" "$stage/rootfs_primary.squashfs" -noappend -no-progress >/dev/null
+
+    # Tiny recovery: init + libc + a handful of executables, well under the
+    # primary's file count.
+    local rec="$TMP/recovery_root"
+    rm -rf "$rec"; mkdir -p "$rec/bin" "$rec/etc" "$rec/lib" "$rec/sbin"
+    printf '#!/bin/sh\n' > "$rec/bin/sh"; chmod 0755 "$rec/bin/sh"
+    printf '\x7fELF init\n' > "$rec/sbin/init"; chmod 0755 "$rec/sbin/init"
+    printf 'root:x:0:0::/:/bin/sh\n' > "$rec/etc/passwd"
+    printf '\x7fELF libc\n' > "$rec/lib/libc.so.0"
+    for i in $(seq 0 10); do
+        printf '\x7fELF recov%s\n' "$i" > "$rec/bin/recov$i"; chmod 0755 "$rec/bin/recov$i"
+    done
+    mksquashfs "$rec" "$stage/recovery.squashfs" -noappend -no-progress >/dev/null
+
+    tar --numeric-owner -C "$stage" -cf "$OUT/rootfs.recovery_secondary_in_tar" .
+    echo "built $OUT/rootfs.recovery_secondary_in_tar"
+}
+
+build_multi_mount_in_tar() {  # primary + TWO app secondaries at DISTINCT mounts
+    # Exercises --merge-secondaries with more than one merged secondary at
+    # different points: the primary declares /storage and /data mounts (fstab)
+    # as fresh empty dirs (NOT the canonical rootfs's pre-populated /opt), and
+    # two independent app filesystems slot in — one at /storage, one at /data,
+    # each pinned by its own dangling reference. Both merge; the merged tree
+    # carries both trees at their own mounts. Used by tests/contract/run.sh.
+    rm -f "$OUT/rootfs.multi_mount_in_tar"
+    local stage="$TMP/multi_mount_in_tar"
+    rm -rf "$stage"; mkdir -p "$stage"
+
+    local prim="$TMP/multi_mount_primary"
+    rm -rf "$prim"; cp -a "$ROOT" "$prim"
+    mkdir -p "$prim/storage" "$prim/data"
+    printf '/dev/mtdblock5 /storage jffs2 defaults 0 0\n' >> "$prim/etc/fstab"
+    printf '/dev/mtdblock6 /data jffs2 defaults 0 0\n' >> "$prim/etc/fstab"
+    # Distinguishing dangling references so each app fs resolves at its OWN
+    # mount (the two are otherwise structurally identical): the /storage app
+    # provides bin/stor0, the /data app provides bin/data0.
+    ln -sf /storage/bin/stor0 "$prim/usr/bin/stortool"
+    ln -sf /data/bin/data0 "$prim/usr/bin/datatool"
+    mksquashfs "$prim" "$stage/rootfs_primary.squashfs" -noappend -no-progress >/dev/null
+
+    build_appfs() {  # $1=dir $2=tag
+        # bin + etc + lib => 3 key-dir markers, clearing find_linux_filesystems'
+        # MIN_REQUIRED so the app fs is detected as a candidate at all.
+        local d="$1" tag="$2"
+        rm -rf "$d"; mkdir -p "$d/bin" "$d/etc" "$d/lib"
+        for i in $(seq 0 10); do
+            printf '#!/bin/sh\necho %s%s\n' "$tag" "$i" > "$d/bin/${tag}$i"
+            chmod 0755 "$d/bin/${tag}$i"
+        done
+        printf '%s=1\n' "$tag" > "$d/etc/${tag}.conf"
+        printf '\x7fELF lib%s\n' "$tag" > "$d/lib/lib${tag}.so"
+    }
+    build_appfs "$TMP/mm_storfs" stor
+    build_appfs "$TMP/mm_datafs" data
+    mksquashfs "$TMP/mm_storfs" "$stage/storfs.squashfs" -noappend -no-progress >/dev/null
+    mksquashfs "$TMP/mm_datafs" "$stage/datafs.squashfs" -noappend -no-progress >/dev/null
+
+    tar --numeric-owner -C "$stage" -cf "$OUT/rootfs.multi_mount_in_tar" .
+    echo "built $OUT/rootfs.multi_mount_in_tar"
+}
+
 build_ext4_in_tar() {  # inner ext4, wrapped in an outer tar
     rm -f "$OUT/rootfs.ext4_in_tar"
     local stage="$TMP/ext4_in_tar"
@@ -299,6 +380,8 @@ for t in "${TYPES[@]}"; do
         overlay_secondary_in_tar) build_overlay_secondary_in_tar ;;
         ab_twin_in_tar) build_ab_twin_in_tar ;;
         orphan_secondary_in_tar) build_orphan_secondary_in_tar ;;
+        recovery_secondary_in_tar) build_recovery_secondary_in_tar ;;
+        multi_mount_in_tar) build_multi_mount_in_tar ;;
         ext4_in_tar)      build_ext4_in_tar ;;
         squashfs) build_squashfs ;;
         cramfs)   build_cramfs ;;

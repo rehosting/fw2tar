@@ -27,6 +27,10 @@
 #                           == primary
 #   [G] orphan skip         a secondary with no mount evidence is NOT merged
 #                           (recorded skipped) but still kept as a secondary
+#   [H] multi-mount         two independent secondaries merge at DIFFERENT
+#                           points (/opt and /data); both land in the merged tree
+#   [I] recovery skip       a tiny init-bearing secondary classifies recovery
+#                           and is skipped (never merged, never the primary)
 #
 # Fixtures are synthetic (behavior harness builders), so no network is needed.
 # Requires the TEST image (fixture builders included).
@@ -92,7 +96,7 @@ echo "[0] build synthetic fixtures (squashfs, two_squashfs_in_tar, opt_secondary
 if in_image '
         set -e
         python3 /tests/behavior/build_rootfs.py /work/rfs /work/expected.json >/dev/null
-        /tests/behavior/make_images.sh /work/rfs /work/fixtures squashfs two_squashfs_in_tar opt_secondary_in_tar overlay_secondary_in_tar ab_twin_in_tar orphan_secondary_in_tar >/dev/null
+        /tests/behavior/make_images.sh /work/rfs /work/fixtures squashfs two_squashfs_in_tar opt_secondary_in_tar overlay_secondary_in_tar ab_twin_in_tar orphan_secondary_in_tar recovery_secondary_in_tar multi_mount_in_tar >/dev/null
     '; then
     ok "fixtures built"
 else
@@ -338,6 +342,66 @@ if in_image 'tar tzf /work/g/out/fw.merged.rootfs.tar.gz 2>/dev/null | grep -q "
     bad "G: orphan content leaked into the merged rootfs"
 else
     ok "G: merged rootfs excludes the un-mergeable orphan"
+fi
+
+# ---------------------------------------------------------------------------
+echo "[H] --merge-secondaries: two secondaries merge at distinct mounts"
+# ---------------------------------------------------------------------------
+mkdir -p "$WORK/h/out"
+cp "$WORK/fixtures/rootfs.multi_mount_in_tar" "$WORK/h/fw.bin"
+if in_image '
+        set -e
+        fakeroot_fw2tar --extractors unblob --merge-secondaries --output /work/h/out/fw /work/h/fw.bin
+    ' > "$WORK/h/run.log" 2>&1; then
+    ok "H: fw2tar exited 0"
+else
+    bad "H: fw2tar failed" "$(tail -5 "$WORK/h/run.log")"
+fi
+H_SIDE="$WORK/h/out/fw.rootfs.tar.gz.manifest.json"
+H_MOUNTS="$(manifest_field "$H_SIDE" 'sorted(x["mount"] for x in m["merge"]["merged"])')"
+if [ "$H_MOUNTS" = "['/data', '/storage']" ]; then
+    ok "H: both secondaries merged, at /data and /storage"
+else
+    bad "H: expected merges at /data and /storage, got $H_MOUNTS"
+fi
+if in_image 'tar tzf /work/h/out/fw.merged.rootfs.tar.gz 2>/dev/null | grep -q "^\./storage/bin/stor0$" \
+          && tar tzf /work/h/out/fw.merged.rootfs.tar.gz 2>/dev/null | grep -q "^\./data/bin/data0$"'; then
+    ok "H: merged tree carries both app trees at their mounts"
+else
+    bad "H: merged tree missing one of the app trees"
+fi
+
+# ---------------------------------------------------------------------------
+echo "[I] --merge-secondaries: a tiny recovery image is classified and skipped"
+# ---------------------------------------------------------------------------
+mkdir -p "$WORK/i/out"
+cp "$WORK/fixtures/rootfs.recovery_secondary_in_tar" "$WORK/i/fw.bin"
+if in_image '
+        set -e
+        fakeroot_fw2tar --extractors unblob --merge-secondaries --output /work/i/out/fw /work/i/fw.bin
+    ' > "$WORK/i/run.log" 2>&1; then
+    ok "I: fw2tar exited 0"
+else
+    bad "I: fw2tar failed" "$(tail -5 "$WORK/i/run.log")"
+fi
+I_SIDE="$WORK/i/out/fw.rootfs.tar.gz.manifest.json"
+# The recovery candidate must be classified recovery and skipped, not merged.
+if [ "$(manifest_field "$I_SIDE" 'any(c["classification"]=="recovery" for c in m["candidates"])')" = "True" ]; then
+    ok "I: a candidate is classified recovery"
+else
+    bad "I: no recovery classification" "$(manifest_field "$I_SIDE" '[(c["index"],c["classification"]) for c in m["candidates"]]')"
+fi
+if [ "$(manifest_field "$I_SIDE" 'any(s.get("reason","").startswith("recovery") for s in m["merge"]["skipped"])')" = "True" ]; then
+    ok "I: recovery image skipped from the merge with that reason"
+else
+    bad "I: recovery not skipped with reason" "$(manifest_field "$I_SIDE" 'm["merge"]')"
+fi
+# The primary must be the real root (bulked-up canonical rootfs), not the
+# recovery image: sbin/init present AND the primary's asset files present.
+if in_image 'tar tzf /work/i/out/fw.rootfs.tar.gz 2>/dev/null | grep -q "^\./usr/lib/asset0.dat$"'; then
+    ok "I: primary is the real root (recovery did not win selection)"
+else
+    bad "I: wrong primary selected"
 fi
 
 # ---------------------------------------------------------------------------

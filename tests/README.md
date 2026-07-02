@@ -36,5 +36,11 @@ against the firmware, and that every advertised secondary filesystem resolves
 the `<base>.merged.rootfs.tar.gz` artifact with a consistent sidecar/trailer
 and candidate + merge reports in the primary manifest; without `--merged` it
 asserts those keys are absent. It is reused by `end_to_end.sh` on real
-firmware (`google_wifi_merge` pins A/B-duplicate dedup, with the merged tree
-baselined like any secondary).
+firmware. The synthetic contract scenarios cover the merge decision space —
+mount inference (`opt_secondary`), overlay-wins collisions, A/B twin dedup,
+orphan skip, multiple secondaries at distinct mounts, and recovery-image skip
+— and the e2e rows pin the same behaviors on real devices:
+`google_wifi_merge` (recovery skip), `ax86u_merge` (low-confidence orphan
+skip), and `rax54s_merge` (two `/bootfs` secondaries merged at one mount, the
+guard for the multi-secondary path emitting each entry once). The merged tree
+is baselined like any secondary.
