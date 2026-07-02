@@ -110,7 +110,10 @@ pub struct SkippedSecondary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Collision {
     pub path: String,
-    /// `"primary"` or `"secondary"`.
+    /// Which entry the merged archive kept: `"primary"`, `"secondary"` (an
+    /// overlay superseding the primary), or `"earlier_secondary"` (two
+    /// secondaries mounting at the same/nested point; the first one written
+    /// wins so the archive never carries a duplicate entry).
     pub kept: String,
     pub secondary_index: usize,
 }
