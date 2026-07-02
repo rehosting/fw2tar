@@ -342,6 +342,8 @@ mod tests {
         updated.secondary_filesystems = vec![SecondaryFilesystem {
             index: 1,
             archive: "primary.1.rootfs.tar.gz".into(),
+            mount: None,
+            classification: None,
         }];
         append_manifest_trailer(&path, &updated).unwrap();
 
