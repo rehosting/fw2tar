@@ -7,8 +7,11 @@ use sha1::{Digest, Sha1};
 use tempfile::TempDir;
 use thiserror::Error;
 
+pub mod classify;
+pub mod dedup;
 pub mod directory_executables;
 pub mod find_linux_filesystems;
+pub mod scoring;
 pub mod signals;
 
 use crate::archive::tar_fs;
