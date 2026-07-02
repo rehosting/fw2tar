@@ -53,35 +53,63 @@ pub fn write_merged(
     // Paths (normalized) to drop from the primary / from each secondary.
     let mut skip_primary: BTreeSet<String> = BTreeSet::new();
     let mut skip_secondary: Vec<BTreeSet<String>> = Vec::with_capacity(secondaries.len());
+    // Non-directory paths already claimed by the primary or an earlier
+    // secondary, so a later secondary mounting at the same or a nested point
+    // never emits a duplicate tar entry (a real case: two /bootfs partitions).
+    // Directories are tracked separately: a dir may legitimately be shared,
+    // and the first writer's header stands.
+    let mut claimed_files: BTreeSet<String> = primary_paths
+        .iter()
+        .filter(|(_, is_dir)| !**is_dir)
+        .map(|(p, _)| p.clone())
+        .collect();
+    let mut claimed_dirs: BTreeSet<String> = primary_paths
+        .iter()
+        .filter(|(_, is_dir)| **is_dir)
+        .map(|(p, _)| p.clone())
+        .collect();
 
     for sec in secondaries {
         let sec_paths = list_entries(&sec.archive, &sec.mount)?;
         let mut skips = BTreeSet::new();
         for (path, sec_is_dir) in &sec_paths {
-            let Some(&prim_is_dir) = primary_paths.get(path) else {
-                continue;
-            };
-            if *sec_is_dir && prim_is_dir {
-                // Same directory on both sides: keep the primary's header,
-                // not a collision worth reporting.
-                skips.insert(path.clone());
+            if *sec_is_dir {
+                // Directory: keep the first header seen (primary or an earlier
+                // secondary), drop later duplicates. Not a reportable collision.
+                if !claimed_dirs.insert(path.clone()) {
+                    skips.insert(path.clone());
+                }
                 continue;
             }
-            let secondary_wins = sec.overlay && !prim_is_dir && !*sec_is_dir;
-            if secondary_wins {
-                skip_primary.insert(path.clone());
-            } else {
-                skips.insert(path.clone());
-            }
-            collisions.push(Collision {
-                path: path.clone(),
-                kept: if secondary_wins {
-                    "secondary".into()
+            // File/symlink. Resolve against the primary first (the reportable,
+            // policy-driven collision), then against earlier secondaries (a
+            // dedup to keep the archive well-formed).
+            if let Some(&prim_is_dir) = primary_paths.get(path) {
+                let secondary_wins = sec.overlay && !prim_is_dir;
+                if secondary_wins {
+                    skip_primary.insert(path.clone());
+                    claimed_files.insert(path.clone());
                 } else {
-                    "primary".into()
-                },
-                secondary_index: sec.index,
-            });
+                    skips.insert(path.clone());
+                }
+                collisions.push(Collision {
+                    path: path.clone(),
+                    kept: if secondary_wins {
+                        "secondary".into()
+                    } else {
+                        "primary".into()
+                    },
+                    secondary_index: sec.index,
+                });
+            } else if !claimed_files.insert(path.clone()) {
+                // Already provided by an earlier secondary: first mount wins.
+                skips.insert(path.clone());
+                collisions.push(Collision {
+                    path: path.clone(),
+                    kept: "earlier_secondary".into(),
+                    secondary_index: sec.index,
+                });
+            }
         }
         skip_secondary.push(skips);
     }
@@ -466,6 +494,57 @@ mod tests {
         assert_eq!(passwd[0].2, 0o600, "overlay's file must win");
         let report = manifest.merge.unwrap();
         assert_eq!(report.collisions[0].kept, "secondary");
+    }
+
+    #[test]
+    fn two_secondaries_at_same_mount_never_duplicate_entries() {
+        // A real case (RAX54S): two candidate filesystems both inferred to
+        // /bootfs. The merged archive must stay well-formed — each path
+        // emitted once, first mount wins, the clash recorded.
+        let tmp = TempDir::new().unwrap();
+        let prim = tmp.path().join("p.tar.gz");
+        let a = tmp.path().join("a.tar.gz");
+        let b = tmp.path().join("b.tar.gz");
+        let out = tmp.path().join("m.tar.gz");
+        make_archive(&prim, &[E::File("bin/sh", 0o755, b"sh")]);
+        make_archive(
+            &a,
+            &[E::Dir("lib", 0o755), E::File("lib/libc.so", 0o755, b"A")],
+        );
+        make_archive(
+            &b,
+            &[
+                E::Dir("lib", 0o755),
+                E::File("lib/libc.so", 0o755, b"B"), // same path as A
+                E::File("lib/extra.so", 0o755, b"B2"), // unique to B
+            ],
+        );
+
+        write_merged(
+            &prim,
+            &[
+                MergeInput { archive: a, index: 1, mount: "/bootfs".into(), overlay: false },
+                MergeInput { archive: b, index: 2, mount: "/bootfs".into(), overlay: false },
+            ],
+            &out,
+            base_manifest(),
+            report_for(&[(1, "/bootfs"), (2, "/bootfs")]),
+        )
+        .unwrap();
+
+        let entries = entry_list(&out);
+        let paths: Vec<&str> = entries.iter().map(|(p, _, _)| p.as_str()).collect();
+        // No duplicates anywhere.
+        let mut sorted = paths.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), paths.len(), "duplicate entries: {paths:?}");
+        // First mount (A) wins the clash; B's unique file still lands.
+        let libc: Vec<_> = entries.iter().filter(|(p, _, _)| p == "./bootfs/lib/libc.so").collect();
+        assert_eq!(libc.len(), 1);
+        assert!(paths.contains(&"./bootfs/lib/extra.so"));
+        // ./bootfs/lib/ appears once despite both secondaries carrying it.
+        assert_eq!(paths.iter().filter(|p| **p == "./bootfs/lib/").count(), 1);
     }
 
     #[test]
