@@ -158,6 +158,41 @@ build_two_squashfs_in_tar() {  # TWO inner squashfs rootfs, wrapped in an outer 
     echo "built $OUT/rootfs.two_sqfs_in_tar"
 }
 
+build_opt_secondary_in_tar() {  # primary rootfs + an app-fs secondary, in a tar
+    # Exercises --merge-secondaries mount inference: the primary carries three
+    # independent pieces of evidence that the secondary mounts at /mydata —
+    # an fstab declaration, an empty /mydata dir, and a dangling symlink into
+    # it — and the secondary is an app-shaped tree (bin/lib/etc, >=10
+    # executables so find_linux_filesystems accepts it, but no init/libc so it
+    # can never outrank the primary). Used by tests/contract/run.sh.
+    rm -f "$OUT/rootfs.opt_secondary_in_tar"
+    local stage="$TMP/opt_secondary_in_tar"
+    rm -rf "$stage"; mkdir -p "$stage"
+
+    local prim="$TMP/opt_secondary_primary"
+    rm -rf "$prim"
+    cp -a "$ROOT" "$prim"
+    mkdir -p "$prim/mydata"
+    printf '/dev/mtdblock5 /mydata jffs2 defaults 0 0\n' >> "$prim/etc/fstab"
+    ln -sf /mydata/bin/tool "$prim/usr/bin/tool"
+    mksquashfs "$prim" "$stage/rootfs_primary.squashfs" -noappend -no-progress >/dev/null
+
+    local sec="$TMP/opt_secondary_appfs"
+    rm -rf "$sec"; mkdir -p "$sec/bin" "$sec/etc" "$sec/lib"
+    printf 'key=value\n' > "$sec/etc/app.conf"
+    printf '\x7fELF libapp\n' > "$sec/lib/libapp.so"
+    for i in $(seq 0 10); do
+        printf '#!/bin/sh\necho app%s\n' "$i" > "$sec/bin/app$i"
+        chmod 0755 "$sec/bin/app$i"
+    done
+    printf '\x7fELF tool\n' > "$sec/bin/tool"
+    chmod 0755 "$sec/bin/tool"
+    mksquashfs "$sec" "$stage/appfs.squashfs" -noappend -no-progress >/dev/null
+
+    tar --numeric-owner -C "$stage" -cf "$OUT/rootfs.opt_secondary_in_tar" .
+    echo "built $OUT/rootfs.opt_secondary_in_tar"
+}
+
 build_ext4_in_tar() {  # inner ext4, wrapped in an outer tar
     rm -f "$OUT/rootfs.ext4_in_tar"
     local stage="$TMP/ext4_in_tar"
@@ -172,6 +207,7 @@ for t in "${TYPES[@]}"; do
         ext2|ext3|ext4) build_extfs "$t" ;;
         squashfs_in_ext4) build_squashfs_in_ext4 ;;
         two_squashfs_in_tar) build_two_squashfs_in_tar ;;
+        opt_secondary_in_tar) build_opt_secondary_in_tar ;;
         ext4_in_tar)      build_ext4_in_tar ;;
         squashfs) build_squashfs ;;
         cramfs)   build_cramfs ;;
