@@ -27,6 +27,12 @@ pub struct Args {
     #[arg(long, default_value_t = 1, alias("primary_limit"))]
     pub primary_limit: usize,
 
+    /// Analyze all candidate filesystems (dedup, classification, explainable
+    /// ranking, mount inference) and additionally emit a merged rootfs at
+    /// <base>.merged.rootfs.tar.gz. Existing outputs are unchanged.
+    #[arg(long, alias("merge_secondaries"))]
+    pub merge_secondaries: bool,
+
     /// Overwrite existing output file
     #[arg(long)]
     pub force: bool,
