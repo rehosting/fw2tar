@@ -9,6 +9,7 @@ use thiserror::Error;
 
 pub mod directory_executables;
 pub mod find_linux_filesystems;
+pub mod signals;
 
 use crate::archive::tar_fs;
 use crate::extractors::{ExtractError, Extractor};
