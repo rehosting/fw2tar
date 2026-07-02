@@ -24,7 +24,7 @@ while [[ $# -gt 0 ]]; do
             echo "  firmware    Names to run (default: all). Known names:"
             echo "              ax1800 rb750gr3 ax86u ac2600 linksys_ax3200"
             echo "              google_wifi google_wifi_multi google_wifi_merge tl_wr841n"
-            echo "              openwrt_x86_64 rax54s"
+            echo "              openwrt_x86_64 rax54s rax54s_merge"
             exit 0
             ;;
         -*)
@@ -354,6 +354,12 @@ download_file() {
 #     its A/B partition scheme carries two full root filesystems, exercising
 #     the secondary-filesystem output (issue #70) on real firmware. The
 #     download is shared with google_wifi via the common filename.
+#   - rax54s_merge: RAX54S under --merge-secondaries via unblob, which finds
+#     three candidate filesystems. Two are small /bootfs images the primary's
+#     rc scripts mount at the same point (mtd:bootfs -> /bootfs), so this is
+#     the real-firmware guard for the multi-secondary same-mount path: both
+#     merge at /bootfs and the writer must still emit each path once (no
+#     duplicate tar entries). Baselines pin the merged tree + both secondaries.
 #   - google_wifi_merge: the same image under --merge-secondaries. Its second
 #     candidate is the ChromeOS recovery initramfs (252 files vs the 3117-file
 #     root), so this pins the classification path: the candidate reports mark
@@ -371,6 +377,7 @@ FIRMWARE_TABLE=(
     "tl_wr841n|tl_wr841n.zip|TL-WR841N|unblob,binwalk|||https://static.tp-link.com/2018/201804/20180403/TL-WR841N(EU)_V14_180319.zip"
     "openwrt_x86_64|openwrt_x86_64_ext4.img.gz|OpenWrt x86-64 ext4|unblob|||https://downloads.openwrt.org/releases/23.05.5/targets/x86/64/openwrt-23.05.5-x86-64-generic-ext4-combined.img.gz"
     "rax54s|RAX54Sv2-V1.1.4.28.zip|RAX54S|binwalk|||https://www.downloads.netgear.com/files/GDC/RAX54S/RAX54Sv2-V1.1.4.28.zip"
+    "rax54s_merge|RAX54Sv2-V1.1.4.28.zip|RAX54S (merge)|unblob|360|--merge-secondaries|https://www.downloads.netgear.com/files/GDC/RAX54S/RAX54Sv2-V1.1.4.28.zip"
 )
 
 table_row() {  # <name> -> echoes the row, or fails

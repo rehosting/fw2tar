@@ -193,6 +193,94 @@ build_opt_secondary_in_tar() {  # primary rootfs + an app-fs secondary, in a tar
     echo "built $OUT/rootfs.opt_secondary_in_tar"
 }
 
+build_overlay_secondary_in_tar() {  # primary rootfs + a config-overlay secondary
+    # Exercises --merge-secondaries overlay semantics: the secondary is a
+    # config partition (etc/var-shaped, config-heavy, no init/libc) whose
+    # files overlay the root — on collision the OVERLAY side must win
+    # (device-written config supersedes factory defaults). To pass
+    # find_linux_filesystems it still needs >=10 executables and >=3 key
+    # markers, so it carries a bin/ of small config scripts; overlay
+    # classification requires exec*10 < config_files, so it also carries a
+    # large etc/config tree. Used by tests/contract/run.sh.
+    rm -f "$OUT/rootfs.overlay_secondary_in_tar"
+    local stage="$TMP/overlay_secondary_in_tar"
+    rm -rf "$stage"; mkdir -p "$stage"
+
+    # Primary references config-partition tools via symlinks that only resolve
+    # once the overlay is present — the dangling-reference evidence that lifts a
+    # root overlay over the merge threshold (structural fit alone is deliberately
+    # below it).
+    local prim="$TMP/overlay_primary"
+    rm -rf "$prim"; cp -a "$ROOT" "$prim"
+    for i in 0 1 2; do
+        ln -sf "/usr/sbin/cfg$i" "$prim/sbin/uci-cfg$i"
+    done
+    mksquashfs "$prim" "$stage/rootfs_primary.squashfs" -noappend -no-progress >/dev/null
+
+    local sec="$TMP/overlay_sec_root"
+    rm -rf "$sec"; mkdir -p "$sec/etc/config" "$sec/var/state" "$sec/usr/sbin"
+    # The collision: same path as the primary's etc/passwd, different content
+    # AND mode — the merged tree must carry THIS one.
+    printf 'root:x:0:0:root:/root:/bin/ash\nadmin:x:1000:1000::/:/bin/ash\n' > "$sec/etc/passwd"
+    chmod 0600 "$sec/etc/passwd"
+    for i in $(seq 0 119); do
+        printf 'option value_%s\n' "$i" > "$sec/etc/config/setting$i.conf"
+    done
+    printf 'state=1\n' > "$sec/var/state/current"
+    # Executables live under usr/ (an overlay-shaped top level) so the tree
+    # both clears find_linux_filesystems' >=10-exec bar and stays >=80%
+    # overlay-shaped for classification.
+    for i in $(seq 0 10); do
+        printf '#!/bin/sh\nuci get %s\n' "$i" > "$sec/usr/sbin/cfg$i"
+        chmod 0755 "$sec/usr/sbin/cfg$i"
+    done
+    mksquashfs "$sec" "$stage/config.squashfs" -noappend -no-progress >/dev/null
+
+    tar --numeric-owner -C "$stage" -cf "$OUT/rootfs.overlay_secondary_in_tar" .
+    echo "built $OUT/rootfs.overlay_secondary_in_tar"
+}
+
+build_ab_twin_in_tar() {  # the SAME rootfs twice (A/B update partitions)
+    # Exercises --merge-secondaries dedup: two byte-identical root
+    # filesystems, as A/B-update devices ship. The twin must collapse
+    # (duplicate_of in the candidate reports, no secondary copy on disk) and
+    # the merged tree must equal the primary's. Used by tests/contract/run.sh.
+    rm -f "$OUT/rootfs.ab_twin_in_tar"
+    local stage="$TMP/ab_twin_in_tar"
+    rm -rf "$stage"; mkdir -p "$stage"
+    mksquashfs "$ROOT" "$stage/rootfs_a.squashfs" -noappend -no-progress >/dev/null
+    cp "$stage/rootfs_a.squashfs" "$stage/rootfs_b.squashfs"
+    tar --numeric-owner -C "$stage" -cf "$OUT/rootfs.ab_twin_in_tar" .
+    echo "built $OUT/rootfs.ab_twin_in_tar"
+}
+
+build_orphan_secondary_in_tar() {  # a secondary with NO mount evidence
+    # Exercises --merge-secondaries conservatism: an app-shaped secondary the
+    # primary never references (no fstab line, no matching empty dir, no
+    # dangling symlinks into it). Mount inference must stay below the
+    # confidence threshold, the merge must SKIP it (recorded with a
+    # best-guess mount), and it still lands as a plain .1.rootfs.tar.gz
+    # secondary. Used by tests/contract/run.sh.
+    rm -f "$OUT/rootfs.orphan_secondary_in_tar"
+    local stage="$TMP/orphan_secondary_in_tar"
+    rm -rf "$stage"; mkdir -p "$stage"
+
+    mksquashfs "$ROOT" "$stage/rootfs_primary.squashfs" -noappend -no-progress >/dev/null
+
+    local sec="$TMP/orphan_sec_root"
+    rm -rf "$sec"; mkdir -p "$sec/bin" "$sec/etc" "$sec/lib"
+    printf 'unreferenced\n' > "$sec/etc/orphan.conf"
+    printf '\x7fELF liborphan\n' > "$sec/lib/liborphan.so"
+    for i in $(seq 0 10); do
+        printf '\x7fELF orphan%s\n' "$i" > "$sec/bin/orphan$i"
+        chmod 0755 "$sec/bin/orphan$i"
+    done
+    mksquashfs "$sec" "$stage/orphanfs.squashfs" -noappend -no-progress >/dev/null
+
+    tar --numeric-owner -C "$stage" -cf "$OUT/rootfs.orphan_secondary_in_tar" .
+    echo "built $OUT/rootfs.orphan_secondary_in_tar"
+}
+
 build_ext4_in_tar() {  # inner ext4, wrapped in an outer tar
     rm -f "$OUT/rootfs.ext4_in_tar"
     local stage="$TMP/ext4_in_tar"
@@ -208,6 +296,9 @@ for t in "${TYPES[@]}"; do
         squashfs_in_ext4) build_squashfs_in_ext4 ;;
         two_squashfs_in_tar) build_two_squashfs_in_tar ;;
         opt_secondary_in_tar) build_opt_secondary_in_tar ;;
+        overlay_secondary_in_tar) build_overlay_secondary_in_tar ;;
+        ab_twin_in_tar) build_ab_twin_in_tar ;;
+        orphan_secondary_in_tar) build_orphan_secondary_in_tar ;;
         ext4_in_tar)      build_ext4_in_tar ;;
         squashfs) build_squashfs ;;
         cramfs)   build_cramfs ;;
