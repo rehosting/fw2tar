@@ -44,7 +44,10 @@ impl Extractor for UnblobExtractor {
                 Vec::new()
             });
 
-        Ok(Extraction { failures })
+        Ok(Extraction {
+            timed_out: false,
+            failures,
+        })
     }
 }
 
@@ -200,7 +203,10 @@ mod tests {
     fn only_failures_that_affect_the_rootfs_count() {
         let failures = parse_report(REPORT.as_bytes(), Path::new("/x")).unwrap();
         assert_eq!(failures.len(), 2);
-        let extraction = Extraction { failures };
+        let extraction = Extraction {
+            timed_out: false,
+            failures,
+        };
 
         let problems = |rootfs: &str| extraction.problems_with(Path::new(rootfs));
         let jffs2 = "/x/fw.bin_extract/0-64.jffs2_new_extract";

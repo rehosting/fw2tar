@@ -55,6 +55,8 @@ pub enum ExtractError {
 /// What an extractor said about a run that left something to look at.
 #[derive(Debug, Default)]
 pub struct Extraction {
+    /// Stopped by `--timeout`, so anything may be missing.
+    pub timed_out: bool,
     pub failures: Vec<Failure>,
 }
 
@@ -66,15 +68,19 @@ pub struct Failure {
 }
 
 impl Extraction {
-    /// Why the filesystem found at `rootfs` may be incomplete: the failures of
-    /// the steps that produced it. Failures elsewhere, such as in an archive
+    /// Why the filesystem found at `rootfs` may be incomplete: a timeout,
+    /// or a failure of a step that produced it. Failures elsewhere, such as in an archive
     /// inside the rootfs or in another partition, do not affect it.
     pub fn problems_with(&self, rootfs: &Path) -> Vec<String> {
-        self.failures
+        let timeout = self
+            .timed_out
+            .then(|| format!("stopped after {} seconds", get_timeout().as_secs()));
+        let failures = self
+            .failures
             .iter()
             .filter(|failure| rootfs.starts_with(&failure.output_dir))
-            .map(|failure| failure.reason.clone())
-            .collect()
+            .map(|failure| failure.reason.clone());
+        timeout.into_iter().chain(failures).collect()
     }
 }
 

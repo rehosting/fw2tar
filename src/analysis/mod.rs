@@ -25,6 +25,8 @@ pub struct ExtractionResult {
     pub archive_hash: String,
     pub file_node_count: usize,
     pub path: PathBuf,
+    /// The extractor was stopped by `--timeout`.
+    pub timed_out: bool,
     /// The manifest embedded in this archive's trailer (input metadata,
     /// extractor, stripped device nodes). Re-emitted as the sidecar for the
     /// winning result.
@@ -82,16 +84,22 @@ pub fn extract_and_process(
     let elapsed = start_time.elapsed().as_secs_f32();
     log::info!("{extractor_name} took {elapsed:.2} seconds");
 
+    let ended = if extraction.timed_out {
+        "ran out of time (see --timeout)"
+    } else {
+        "finished"
+    };
+
     let rootfs_choices = find_linux_filesystems(extract_dir, None, extractor_name);
 
     if rootfs_choices.is_empty() {
-        eprintln!("fw2tar:   {extractor_name} finished in {elapsed:.1}s — no Linux filesystem found");
+        eprintln!("fw2tar:   {extractor_name} {ended} in {elapsed:.1}s — no Linux filesystem found");
         log::error!("No Linux filesystems found extracting {in_file:?} with {extractor_name}");
         return Err(ExtractProcessError::FailToFind);
     }
 
     eprintln!(
-        "fw2tar:   {extractor_name} finished in {elapsed:.1}s — found {n} candidate filesystem(s)",
+        "fw2tar:   {extractor_name} {ended} in {elapsed:.1}s — found {n} candidate filesystem(s)",
         n = rootfs_choices.len()
     );
 
@@ -129,6 +137,7 @@ pub fn extract_and_process(
             archive_hash,
             file_node_count,
             path: tar_path,
+            timed_out: extraction.timed_out,
             manifest,
         });
     }

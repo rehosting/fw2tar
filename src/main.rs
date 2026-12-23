@@ -18,18 +18,27 @@ fn main() {
     pretty_env_logger::init_custom_env("FW2TAR_LOG");
 
     match fw2tar::main(args) {
-        Ok((res, output_path)) => match res {
-            BestExtractor::Best(extractor) => {
-                println!("Best extractor: {extractor}, archive at {output_path:?}");
+        Ok((res, output_path, timed_out)) => {
+            match res {
+                BestExtractor::Best(extractor) => {
+                    println!("Best extractor: {extractor}, archive at {output_path:?}");
+                }
+                BestExtractor::Only(extractor) => {
+                    println!("Only extractor: {extractor}, archive at {output_path:?}");
+                }
+                BestExtractor::None => {
+                    println!("No extractor succeeded.");
+                    exit(2);
+                }
             }
-            BestExtractor::Only(extractor) => {
-                println!("Only extractor: {extractor}, archive at {output_path:?}");
+
+            if timed_out {
+                eprintln!(
+                    "The archive is incomplete: no extractor finished in time. Use a higher --timeout."
+                );
+                exit(3);
             }
-            BestExtractor::None => {
-                println!("No extractor succeeded.");
-                exit(2);
-            }
-        },
+        }
         Err(e) => {
             eprintln!("{e}");
             exit(1);

@@ -1,4 +1,9 @@
+use nix::sys::signal::{killpg, Signal};
+use nix::unistd::Pid;
+
 use super::{get_timeout, ExtractError, Extraction, Extractor};
+use std::io;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -30,12 +35,13 @@ impl Extractor for BinwalkExtractor {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .stdin(Stdio::null())
+            // Its own group, so that a timeout also stops the tools it started.
+            .process_group(0)
             .spawn()?;
 
         let timed_out = child.wait_timeout(get_timeout())?.is_none();
         if timed_out {
-            log::warn!("binwalk timed out. Use `--timeout` to let it run longer.");
-            child.kill()?;
+            killpg(Pid::from_raw(child.id() as i32), Signal::SIGKILL).map_err(io::Error::from)?;
         }
 
         let output = child.wait_with_output()?;
@@ -43,6 +49,9 @@ impl Extractor for BinwalkExtractor {
         self.cmd_output_to_result(output, timed_out, verbose)?;
 
         // binwalk does not say when a tool it ran failed.
-        Ok(Extraction::default())
+        Ok(Extraction {
+            timed_out,
+            failures: Vec::new(),
+        })
     }
 }
