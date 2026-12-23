@@ -5,9 +5,7 @@ mod error;
 pub mod extractors;
 pub mod metadata;
 
-use analysis::{
-    extract_and_process, extractor_log_path, ExtractProcessError, ExtractionResult,
-};
+use analysis::{extract_and_process, extractor_log_path, ExtractProcessError, ExtractionResult};
 pub use error::Fw2tarError;
 use metadata::{Manifest, Metadata, SecondaryFilesystem};
 
@@ -337,8 +335,14 @@ mod tests {
             candidates[0].extractor
         };
 
-        assert_eq!(best(vec![candidate("binwalk", 9), candidate("unblob", 8)]), "binwalk");
-        assert_eq!(best(vec![candidate("binwalk", 9), candidate("unblob", 9)]), "unblob");
+        assert_eq!(
+            best(vec![candidate("binwalk", 9), candidate("unblob", 8)]),
+            "binwalk"
+        );
+        assert_eq!(
+            best(vec![candidate("binwalk", 9), candidate("unblob", 9)]),
+            "unblob"
+        );
 
         let mut stopped = candidate("binwalk", 9);
         stopped.timed_out = true;

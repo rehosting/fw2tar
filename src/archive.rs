@@ -379,9 +379,9 @@ mod tests {
         write_manifest_trailer, Compression, DeviceKind, File, GzEncoder, RemovedDevice,
     };
     use crate::metadata::{Manifest, Metadata, SecondaryFilesystem, MANIFEST_VERSION};
+    use std::ffi::OsStr;
     use std::fs;
     use std::io::{Read, Write};
-    use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
     use std::path::Path;
@@ -564,7 +564,11 @@ mod tests {
     #[test]
     fn entries_nobody_may_read_are_archived_with_their_mode() {
         let root = tempfile::tempdir().unwrap();
-        populate(root.path(), &["locked/inner"], &["shadow", "locked/inner/f"]);
+        populate(
+            root.path(),
+            &["locked/inner"],
+            &["shadow", "locked/inner/f"],
+        );
         for name in ["shadow", "locked/inner/f", "locked/inner", "locked"] {
             let locked = fs::Permissions::from_mode(0o000);
             fs::set_permissions(root.path().join(name), locked).unwrap();
@@ -573,7 +577,13 @@ mod tests {
         let (manifest, entries) = archive(root.path(), false);
         assert_eq!(
             names(&entries),
-            ["./", "./locked/", "./locked/inner/", "./locked/inner/f", "./shadow"]
+            [
+                "./",
+                "./locked/",
+                "./locked/inner/",
+                "./locked/inner/f",
+                "./shadow"
+            ]
         );
         for (path, header) in &entries[1..] {
             assert_eq!(header.mode().unwrap() & 0o7777, 0, "{path:?}");
@@ -595,7 +605,10 @@ mod tests {
 
         let mut listed = manifest.extractor_dirs;
         listed.sort();
-        assert_eq!(listed, ["/_c.gz.extracted", "/a.gz_extract", "/b.gz.extracted"]);
+        assert_eq!(
+            listed,
+            ["/_c.gz.extracted", "/a.gz_extract", "/b.gz.extracted"]
+        );
     }
 
     #[test]
@@ -650,7 +663,13 @@ mod tests {
         let (_, entries) = archive(&root, false);
         assert_eq!(
             names(&entries),
-            ["./", "./etc/", "./etc/0.tar", "./etc/squashfs-root/", "./squashfs-root.conf"]
+            [
+                "./",
+                "./etc/",
+                "./etc/0.tar",
+                "./etc/squashfs-root/",
+                "./squashfs-root.conf"
+            ]
         );
     }
 }
