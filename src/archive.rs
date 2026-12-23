@@ -7,7 +7,7 @@ use std::sync::Mutex;
 
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use nix::unistd::{Gid, Group, Uid, User};
+use nix::unistd::geteuid;
 use serde::{Deserialize, Serialize};
 use walkdir::{DirEntry, WalkDir};
 
@@ -94,6 +94,26 @@ pub fn tar_fs(
     fw2tar_metadata: &Metadata,
     extractor_name: &str,
 ) -> io::Result<(usize, Manifest)> {
+    // Only root, real or fakeroot, can give extracted files their owner. For
+    // anyone else every file belongs to the caller, which says nothing about
+    // the firmware, so record root instead of leaking the caller's ids.
+    let keep_owners = geteuid().is_root();
+    tar_fs_impl(
+        rootfs_dir,
+        tar_path,
+        fw2tar_metadata,
+        extractor_name,
+        keep_owners,
+    )
+}
+
+fn tar_fs_impl(
+    rootfs_dir: &Path,
+    tar_path: &Path,
+    fw2tar_metadata: &Metadata,
+    extractor_name: &str,
+    keep_owners: bool,
+) -> io::Result<(usize, Manifest)> {
     let mut tar_entry_count = 0;
     let prefix_to_skip = rootfs_dir.components().count();
     let removed_devices: Mutex<Vec<RemovedDevice>> = Mutex::new(Vec::new());
@@ -161,6 +181,24 @@ pub fn tar_fs(
         header.set_metadata_in_mode(&metadata, tar::HeaderMode::Deterministic);
         header.set_mode(metadata.permissions().mode());
 
+        // Deterministic mode zeroes the owner.
+        let (uid, gid) = if keep_owners {
+            (metadata.uid(), metadata.gid())
+        } else {
+            (0, 0)
+        };
+        header.set_uid(uid.into());
+        header.set_gid(gid.into());
+
+        // tar prefers names over ids when it unpacks as root. Any other name
+        // would come from this machine's user database, not the firmware's.
+        if uid == 0 {
+            header.set_username("root")?;
+        }
+        if gid == 0 {
+            header.set_groupname("root")?;
+        }
+
         if entry_path == "./" {
             header.set_mode(0o755);
         }
@@ -169,14 +207,6 @@ pub fn tar_fs(
 
         if metadata.is_file() {
             header.set_size(data.len() as u64); // buffering to prevent ToKToU
-        }
-
-        if let Ok(Some(user)) = User::from_uid(Uid::from_raw(metadata.uid())) {
-            header.set_username(&user.name).unwrap();
-        }
-
-        if let Ok(Some(user)) = Group::from_gid(Gid::from_raw(metadata.gid())) {
-            header.set_groupname(&user.name).unwrap();
         }
 
         header.set_cksum();
@@ -277,11 +307,52 @@ pub fn parse_manifest_trailer(decompressed: &[u8]) -> Option<Manifest> {
 #[cfg(test)]
 mod tests {
     use super::{
-        append_manifest_trailer, is_extraction_artifact, parse_manifest_trailer,
+        append_manifest_trailer, is_extraction_artifact, parse_manifest_trailer, tar_fs_impl,
         write_manifest_trailer, Compression, DeviceKind, File, GzEncoder, RemovedDevice,
     };
     use crate::metadata::{Manifest, Metadata, SecondaryFilesystem, MANIFEST_VERSION};
+    use std::fs;
     use std::io::{Read, Write};
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+
+    type Entries = Vec<(Vec<u8>, tar::Header)>;
+
+    /// Archive `root` and return the manifest with every entry's path and header.
+    fn archive(root: &Path, keep_owners: bool) -> (Manifest, Entries) {
+        let out = tempfile::tempdir().unwrap();
+        let path = out.path().join("rootfs.tar.gz");
+        let input = sample_manifest().input;
+        let (_, manifest) = tar_fs_impl(root, &path, &input, "unblob", keep_owners).unwrap();
+        let gz = flate2::read::MultiGzDecoder::new(File::open(&path).unwrap());
+        let entries = tar::Archive::new(gz)
+            .entries()
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (entry.path_bytes().into_owned(), entry.header().clone())
+            })
+            .collect();
+        (manifest, entries)
+    }
+
+    #[test]
+    fn owners_are_kept_only_when_they_are_the_firmwares() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("file"), b"x").unwrap();
+        let metadata = fs::metadata(root.path().join("file")).unwrap();
+        let owners = |keep| -> Vec<(u64, u64)> {
+            let (_, entries) = archive(root.path(), keep);
+            entries
+                .iter()
+                .map(|(_, h)| (h.uid().unwrap(), h.gid().unwrap()))
+                .collect()
+        };
+
+        let real = (metadata.uid().into(), metadata.gid().into());
+        assert_eq!(owners(true), [real, real]);
+        assert_eq!(owners(false), [(0, 0), (0, 0)]);
+    }
 
     fn sample_manifest() -> Manifest {
         Manifest::new(
