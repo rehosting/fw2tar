@@ -65,8 +65,11 @@
             src = binwalk-v2;
           };
 
-          # binwalk v3 (Rust) owns the `binwalk` binary.
-          binwalkV3 = pkgs.binwalk;
+          # binwalk v3 (Rust) owns the `binwalk` binary. It puts its own tools
+          # first on PATH; give it the jefferson that unblob patches.
+          binwalkV3 = pkgs.binwalk.override {
+            inherit (unblob.legacyPackages.${system}) jefferson;
+          };
 
           # Python interpreter for `python3 -m binwalk` (v2). binwalk v2 is the
           # binwalk2 module and is pinned to <=3.11 (it imports `imp`).
