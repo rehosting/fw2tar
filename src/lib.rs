@@ -3,6 +3,7 @@ pub mod archive;
 pub mod args;
 mod error;
 pub mod extractors;
+pub mod kernel;
 pub mod metadata;
 
 use analysis::{extract_and_process, extractor_log_path, ExtractProcessError, ExtractionResult};

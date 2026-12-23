@@ -137,6 +137,16 @@
               };
             };
 
+            # The kernel search runs these. They come with the extraction tools.
+            nativeCheckInputs = with pkgs; [
+              bzip2
+              gzip
+              lz4
+              lzop
+              xz
+              zstd
+            ];
+
             # fw2tar's own logic is exercised by `cargo test`; the benches need
             # criterion and are not part of the package check.
             doCheck = true;
