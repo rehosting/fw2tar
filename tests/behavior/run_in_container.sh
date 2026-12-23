@@ -56,24 +56,27 @@ FIXTURES=(
 # extracts cramfs/cpio where the older build produced no rootfs). 2026-06-23:
 # unblob/binwalk now extract an iso9660 rootfs (Rock Ridge drops suid/sgid/sticky
 # + some symlinks); pinned exact mismatch counts for every known-bug cell.
+# 2026-12-22: owners are checked. +4 where the extractor restores none (unblob's cpio
+# handler, jefferson, 7z, binwalk v3's own extractors), +1 where only a symlink's is
+# lost (debugfs, ubireader) or cut to the format's 8-bit gid (cramfs).
 declare -A EXPECT=(
     [squashfs/unblob]=ok    [squashfs/binwalk]=ok    [squashfs/binwalkv3]=ok
-    [cramfs/unblob]=ok      [cramfs/binwalk]=ok      [cramfs/binwalkv3]=diff:6
-    [ubifs/unblob]=ok       [ubifs/binwalk]=ok       [ubifs/binwalkv3]=none
-    [jffs2/unblob]=ok       [jffs2/binwalk]=diff:3   [jffs2/binwalkv3]=diff:3
-    [ext2/unblob]=ok        [ext2/binwalk]=none      [ext2/binwalkv3]=none
-    [ext3/unblob]=ok        [ext3/binwalk]=none      [ext3/binwalkv3]=none
-    [ext4/unblob]=ok        [ext4/binwalk]=none      [ext4/binwalkv3]=none
-    [romfs/unblob]=none     [romfs/binwalk]=none     [romfs/binwalkv3]=diff:23
-    [iso9660/unblob]=diff:6 [iso9660/binwalk]=diff:6 [iso9660/binwalkv3]=none
+    [cramfs/unblob]=diff:1      [cramfs/binwalk]=diff:1      [cramfs/binwalkv3]=diff:10
+    [ubifs/unblob]=diff:1       [ubifs/binwalk]=diff:1       [ubifs/binwalkv3]=none
+    [jffs2/unblob]=diff:4   [jffs2/binwalk]=diff:7   [jffs2/binwalkv3]=diff:7
+    [ext2/unblob]=diff:1    [ext2/binwalk]=none      [ext2/binwalkv3]=none
+    [ext3/unblob]=diff:1    [ext3/binwalk]=none      [ext3/binwalkv3]=none
+    [ext4/unblob]=diff:1    [ext4/binwalk]=none      [ext4/binwalkv3]=none
+    [romfs/unblob]=none     [romfs/binwalk]=none     [romfs/binwalkv3]=diff:27
+    [iso9660/unblob]=diff:10 [iso9660/binwalk]=diff:10 [iso9660/binwalkv3]=none
     [fat/unblob]=none       [fat/binwalk]=none       [fat/binwalkv3]=none
-    [cpio/unblob]=ok        [cpio/binwalk]=ok        [cpio/binwalkv3]=diff:6
+    [cpio/unblob]=diff:4    [cpio/binwalk]=ok        [cpio/binwalkv3]=diff:10
     [tar/unblob]=ok         [tar/binwalk]=ok         [tar/binwalkv3]=ok
-    [zip/unblob]=diff:6     [zip/binwalk]=diff:4     [zip/binwalkv3]=diff:6
+    [zip/unblob]=diff:10     [zip/binwalk]=diff:8     [zip/binwalkv3]=diff:10
     # nested fixtures (baselined 2026-06-28): the inner rootfs must be selected
     # through the outer container with full fidelity for unblob.
     [squashfs_in_ext4/unblob]=ok  [squashfs_in_ext4/binwalk]=none [squashfs_in_ext4/binwalkv3]=ok
-    [ext4_in_tar/unblob]=ok       [ext4_in_tar/binwalk]=none      [ext4_in_tar/binwalkv3]=none
+    [ext4_in_tar/unblob]=diff:1   [ext4_in_tar/binwalk]=none      [ext4_in_tar/binwalkv3]=none
 )
 
 # Optional fixture subset (positional args). Empty => all fixtures.
@@ -189,6 +192,11 @@ for key in "${!EXPECT[@]}"; do
     fi
 done
 
+# The mismatches a cell has anyway; anything above that is cruft.
+known_mismatches() {
+    case "${EXPECT[$1]}" in diff:*) echo "${EXPECT[$1]#diff:}" ;; *) echo 0 ;; esac
+}
+
 # ---- no-cruft gate ----
 # A correct fw2tar output is ONLY the real rootfs: no extractor scaffolding
 # (unblob's `*.extracted` wrappers, `<offset>-<offset>` chunk dirs, leftover
@@ -209,7 +217,7 @@ for cell in "${NOCRUFT_CELLS[@]}"; do
     fi
     n="$("$BEHAVIOR/check_behavior.py" --tar "$rootfs" --expected "$EXPECTED" \
           --name "$name" --strict-extras --report 2>"$WORK/${name}_${extractor}.cruft")"
-    if [ "$n" = "0" ]; then
+    if [ "$n" = "$(known_mismatches "$cell")" ]; then
         echo -e "${GREEN}no-cruft $cell: clean${END}"
     else
         echo -e "${RED}NO-CRUFT $cell: $n unexpected/mismatched entr(y/ies)${END}"
@@ -250,7 +258,7 @@ for t in "${RECURSION_TYPES[@]}"; do
         n="$("$BEHAVIOR/check_behavior.py" --tar "$rootfs" --expected "$ART_EXPECTED" \
               --name "artifact_${t}_${e}" --strict-extras --report \
               2>"$WORK/artifact_${t}_${e}.cruft")"
-        if [ "$n" = "0" ]; then
+        if [ "$n" = "$(known_mismatches "$t/$e")" ]; then
             echo -e "${GREEN}recursion-cruft $t/$e: clean (artifact kept, recursion stripped)${END}"
         else
             echo -e "${RED}RECURSION-CRUFT $t/$e: $n leaked/mismatched entr(y/ies)${END}"
@@ -266,9 +274,9 @@ done
 # expected mismatch count, as in EXPECT.
 declare -A AWKWARD_EXPECT=(
     [squashfs/unblob]=0 [squashfs/binwalk]=0 [squashfs/binwalkv3]=0
-    [ext4/unblob]=0
-    [jffs2/unblob]=0
-    [cpio/unblob]=0     [cpio/binwalk]=0
+    [ext4/unblob]=1
+    [jffs2/unblob]=4
+    [cpio/unblob]=4     [cpio/binwalk]=0
     [tar/unblob]=0      [tar/binwalk]=0      [tar/binwalkv3]=0
 )
 AWK_SRC="$WORK/rootfs_awkward"
