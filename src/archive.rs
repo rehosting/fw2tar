@@ -1,6 +1,8 @@
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Cursor, Write};
 use std::iter;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
@@ -23,34 +25,51 @@ pub const MANIFEST_MAGIC: &[u8; 16] = b"made with fw2tar";
 /// Version of the trailer *framing* (distinct from the manifest schema version).
 const TRAILER_FRAME_VERSION: u16 = 1;
 
-// Names that an extractor gives to the recursive-unpack / carve directories it
-// creates *in place* next to the data it came from. These are scaffolding, not
-// firmware: they must be excluded both from the output archive (`tar_fs`) and
-// from rootfs detection (`directory_executables`). This is the single source of
-// truth for both — keeping them in one list is what stops the two from drifting
-// (a drift is exactly what let binwalk v3's `.extracted` dirs leak originally).
-//
-//   suffix `_extract`                  unblob      (`<name>_extract`)
-//   suffix `.extracted`                binwalk v3  (`<name>.extracted`; nested
-//                                                    `decompressed.bin`/`0` live
-//                                                    under it, pruned with it)
-//   suffix `.uncompressed`/`.unknown`  unblob carve chunks
-//   prefix `squashfs-root`             binwalk     (`squashfs-root`, `squashfs-root-0`)
-//   prefix `cpio-root`                 binwalk     (`cpio-root`)
-//   prefix `0.tar`                     binwalk     (`0.tar`, `0.tar.gz`)
-static ARTIFACT_PREFIXES: &[&str] = &["0.tar", "squashfs-root", "cpio-root"];
-static ARTIFACT_SUFFIXES: &[&str] = &["_extract", ".extracted", ".uncompressed", ".unknown"];
+/// True when `path`, an entry below `rootfs_dir`, was put there by an extractor
+/// and is not part of the firmware. Both the output archive (`tar_fs`) and rootfs
+/// detection (`directory_executables`) must use this, so the two cannot drift.
+///
+/// The name alone is not enough, since firmware has files called `cab_extract`
+/// or `modules.unknown` too. Extractors leave exactly two kinds of entries:
+///
+/// * The directory a file was unpacked into, next to that file: `x_extract`
+///   (unblob), `x.extracted` (binwalk v3) or `_x.extracted` (binwalk v2).
+/// * When binwalk v2 unpacks an archive straight into its own `_x.extracted`
+///   directory and that becomes the rootfs: the carved `0.tar*` and the
+///   `squashfs-root*` and `cpio-root*` directories at its top.
+pub fn is_extraction_artifact(rootfs_dir: &Path, path: &Path, is_dir: bool) -> bool {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return false;
+    };
+    let name = name.as_bytes();
+    let has_sibling = |sibling: &[u8]| {
+        !sibling.is_empty()
+            && parent
+                .join(OsStr::from_bytes(sibling))
+                .symlink_metadata()
+                .is_ok()
+    };
 
-/// True when a path component looks like an extractor artifact (an intermediate
-/// carve/unpack directory) that should be excluded from the output archive and
-/// ignored during rootfs detection.
-pub fn is_extraction_artifact(name: &str) -> bool {
-    ARTIFACT_PREFIXES
-        .iter()
-        .any(|prefix| name.starts_with(prefix))
-        || ARTIFACT_SUFFIXES
-            .iter()
-            .any(|suffix| name.ends_with(suffix))
+    if is_dir {
+        if let Some(source) = name.strip_suffix(b"_extract") {
+            if has_sibling(source) {
+                return true;
+            }
+        }
+        if let Some(source) = name.strip_suffix(b".extracted") {
+            if has_sibling(source) || source.strip_prefix(b"_").is_some_and(has_sibling) {
+                return true;
+            }
+        }
+    }
+
+    let in_binwalk_dir = parent == rootfs_dir
+        && rootfs_dir.file_name().is_some_and(|dir| {
+            dir.as_bytes().starts_with(b"_") && dir.as_bytes().ends_with(b".extracted")
+        });
+    in_binwalk_dir
+        && (name.starts_with(b"0.tar")
+            || is_dir && (name.starts_with(b"squashfs-root") || name.starts_with(b"cpio-root")))
 }
 
 /// Character or block special file. Serialized as "char"/"block".
@@ -117,6 +136,15 @@ fn tar_fs_impl(
     let mut tar_entry_count = 0;
     let prefix_to_skip = rootfs_dir.components().count();
     let removed_devices: Mutex<Vec<RemovedDevice>> = Mutex::new(Vec::new());
+    let extractor_dirs: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    let path_in_rootfs = |path: &Path| -> String {
+        iter::once(Component::RootDir)
+            .chain(path.components().skip(prefix_to_skip))
+            .collect::<PathBuf>()
+            .to_string_lossy()
+            .into_owned()
+    };
 
     let should_add_to_tar = |entry: &DirEntry| {
         if entry.path() == rootfs_dir {
@@ -125,12 +153,9 @@ fn tar_fs_impl(
 
         if let Ok(meta) = entry.metadata() {
             if let Some(kind) = device_kind(meta.file_type()) {
-                let path: PathBuf = iter::once(Component::RootDir)
-                    .chain(entry.path().components().skip(prefix_to_skip))
-                    .collect();
                 let rdev = meta.rdev();
                 removed_devices.lock().unwrap().push(RemovedDevice {
-                    path: path.to_string_lossy().into_owned(),
+                    path: path_in_rootfs(entry.path()),
                     kind,
                     major: libc::major(rdev) as u64,
                     minor: libc::minor(rdev) as u64,
@@ -140,12 +165,14 @@ fn tar_fs_impl(
             }
         }
 
-        entry
-            .path()
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(|name| !is_extraction_artifact(name))
-            .unwrap_or(true)
+        if is_extraction_artifact(rootfs_dir, entry.path(), entry.file_type().is_dir()) {
+            let path = path_in_rootfs(entry.path());
+            log::info!("{extractor_name}: leaving out {path}, made by the extractor");
+            extractor_dirs.lock().unwrap().push(path);
+            return false;
+        }
+
+        true
     };
 
     let file = File::create(tar_path)?;
@@ -228,11 +255,12 @@ fn tar_fs_impl(
 
     let mut encoder = tar.into_inner()?;
 
-    let manifest = Manifest::new(
+    let mut manifest = Manifest::new(
         fw2tar_metadata.clone(),
         extractor_name,
         removed_devices.into_inner().unwrap(),
     );
+    manifest.extractor_dirs = extractor_dirs.into_inner().unwrap();
 
     write_manifest_trailer(&mut encoder, &manifest)?;
 
@@ -307,8 +335,8 @@ pub fn parse_manifest_trailer(decompressed: &[u8]) -> Option<Manifest> {
 #[cfg(test)]
 mod tests {
     use super::{
-        append_manifest_trailer, is_extraction_artifact, parse_manifest_trailer, tar_fs_impl,
-        write_manifest_trailer, Compression, DeviceKind, File, GzEncoder, RemovedDevice,
+        append_manifest_trailer, parse_manifest_trailer, tar_fs_impl, write_manifest_trailer,
+        Compression, DeviceKind, File, GzEncoder, RemovedDevice,
     };
     use crate::metadata::{Manifest, Metadata, SecondaryFilesystem, MANIFEST_VERSION};
     use std::fs;
@@ -454,33 +482,93 @@ mod tests {
         assert_eq!(j["mode"], 0o600);
     }
 
-    #[test]
-    fn flags_bad_prefixes() {
-        assert!(is_extraction_artifact("0.tar"));
-        assert!(is_extraction_artifact("0.tar.gz"));
-        assert!(is_extraction_artifact("squashfs-root"));
-        assert!(is_extraction_artifact("squashfs-root-0"));
-        // cpio-root must be stripped from output too, not just ignored during
-        // detection (the two used to live in separate, drift-prone lists).
-        assert!(is_extraction_artifact("cpio-root"));
-    }
-
-    #[test]
-    fn flags_bad_suffixes() {
-        assert!(is_extraction_artifact("firmware.bin_extract"));
-        assert!(is_extraction_artifact("data.uncompressed"));
-        assert!(is_extraction_artifact("blob.unknown"));
-        // binwalk v3 names its in-place recursion dirs `<name>.extracted`.
-        assert!(is_extraction_artifact("payload.tar.gz.extracted"));
-    }
-
-    #[test]
-    fn keeps_real_rootfs_entries() {
-        for name in ["bin", "etc", "usr", "sh", "passwd", "busybox", "libc.so.0"] {
-            assert!(
-                !is_extraction_artifact(name),
-                "{name} should not be treated as an artifact"
-            );
+    /// Create `dirs` and `files` below `root`.
+    fn populate(root: &Path, dirs: &[&str], files: &[&str]) {
+        for dir in dirs {
+            fs::create_dir_all(root.join(dir)).unwrap();
         }
+        for file in files {
+            fs::write(root.join(file), b"x").unwrap();
+        }
+    }
+
+    fn names(entries: &Entries) -> Vec<String> {
+        let mut names: Vec<_> = entries
+            .iter()
+            .map(|(path, _)| String::from_utf8(path.clone()).unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn directories_unpacked_next_to_their_source_are_left_out() {
+        let root = tempfile::tempdir().unwrap();
+        let made = ["a.gz_extract", "b.gz.extracted", "_c.gz.extracted"];
+        populate(root.path(), &made, &["a.gz", "b.gz", "c.gz"]);
+        populate(root.path(), &[], &["a.gz_extract/inner"]);
+
+        let (manifest, entries) = archive(root.path(), false);
+        assert_eq!(names(&entries), ["./", "./a.gz", "./b.gz", "./c.gz"]);
+
+        let mut listed = manifest.extractor_dirs;
+        listed.sort();
+        assert_eq!(listed, ["/_c.gz.extracted", "/a.gz_extract", "/b.gz.extracted"]);
+    }
+
+    #[test]
+    fn firmware_with_extractor_like_names_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        populate(
+            root.path(),
+            &["cpio-root-tools", "squashfs-root", "backup_extract"],
+            &[
+                "cab",
+                "cab_extract",
+                "modules.unknown",
+                "x.uncompressed",
+                "y.extracted",
+                "0.tar.gz",
+                "squashfs-root/file",
+                "backup_extract/file",
+            ],
+        );
+
+        let (manifest, entries) = archive(root.path(), false);
+        assert_eq!(
+            names(&entries),
+            [
+                "./",
+                "./0.tar.gz",
+                "./backup_extract/",
+                "./backup_extract/file",
+                "./cab",
+                "./cab_extract",
+                "./cpio-root-tools/",
+                "./modules.unknown",
+                "./squashfs-root/",
+                "./squashfs-root/file",
+                "./x.uncompressed",
+                "./y.extracted",
+            ]
+        );
+        assert!(manifest.extractor_dirs.is_empty());
+    }
+
+    #[test]
+    fn carved_files_in_binwalks_own_directory_are_left_out() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().join("_fw.bin.extracted");
+        populate(
+            &root,
+            &["squashfs-root", "cpio-root", "etc/squashfs-root"],
+            &["0.tar", "etc/0.tar", "squashfs-root.conf"],
+        );
+
+        let (_, entries) = archive(&root, false);
+        assert_eq!(
+            names(&entries),
+            ["./", "./etc/", "./etc/0.tar", "./etc/squashfs-root/", "./squashfs-root.conf"]
+        );
     }
 }
