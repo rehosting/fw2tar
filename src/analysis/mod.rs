@@ -10,7 +10,7 @@ use thiserror::Error;
 pub mod directory_executables;
 pub mod find_linux_filesystems;
 
-use crate::archive::tar_fs;
+use crate::archive::{tar_fs, unlock_dirs};
 use crate::extractors::{ExtractError, Extractor};
 use crate::metadata::{Manifest, Metadata};
 use find_linux_filesystems::find_linux_filesystems;
@@ -84,6 +84,8 @@ pub fn extract_and_process(
     let elapsed = start_time.elapsed().as_secs_f32();
     log::info!("{extractor_name} took {elapsed:.2} seconds");
 
+    let dir_modes = unlock_dirs(extract_dir);
+
     let ended = if extraction.timed_out {
         "ran out of time (see --timeout)"
     } else {
@@ -123,9 +125,10 @@ pub fn extract_and_process(
             eprintln!("fw2tar:   {extractor_name}: files may be missing: {problem}");
         }
 
-        let (file_node_count, manifest) =
-            tar_fs(&fs.path, &tar_path, metadata, extractor_name, incomplete)
-                .map_err(ExtractProcessError::TarFail)?;
+        let mut manifest = Manifest::new(metadata.clone(), extractor_name, Vec::new());
+        manifest.incomplete = incomplete;
+        let (file_node_count, manifest) = tar_fs(&fs.path, &tar_path, manifest, &dir_modes)
+            .map_err(ExtractProcessError::TarFail)?;
         let archive_hash = sha1_file(&tar_path).map_err(ExtractProcessError::HashFail)?;
 
         results.lock().unwrap().push(ExtractionResult {

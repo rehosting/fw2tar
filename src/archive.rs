@@ -1,5 +1,6 @@
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File};
+use std::fs::{self, File, Permissions};
 use std::io::{self, Cursor, Write};
 use std::iter;
 use std::os::unix::ffi::OsStrExt;
@@ -13,7 +14,7 @@ use nix::unistd::geteuid;
 use serde::{Deserialize, Serialize};
 use walkdir::{DirEntry, WalkDir};
 
-use crate::metadata::{Manifest, Metadata};
+use crate::metadata::Manifest;
 
 const FIXED_TIMESTAMP: u64 = 1546318800; // Tue Jan 01 2019 05:00:00 GMT+0000
 
@@ -107,33 +108,67 @@ pub struct RemovedDevice {
     pub mode: u32,
 }
 
+/// Lets the current user list and enter every directory below `dir`, and returns
+/// the mode each changed one had. fakeroot pretends to be root, but the kernel
+/// still refuses to open what the real user may not.
+pub fn unlock_dirs(dir: &Path) -> HashMap<PathBuf, u32> {
+    let mut modes = HashMap::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(metadata) = dir.symlink_metadata() else {
+            continue;
+        };
+        let mode = metadata.permissions().mode();
+        let denied = |e: &io::Error| e.kind() == io::ErrorKind::PermissionDenied;
+        if mode & 0o500 != 0o500 || fs::read_dir(&dir).is_err_and(|e| denied(&e)) {
+            if fs::set_permissions(&dir, Permissions::from_mode(mode | 0o700)).is_ok() {
+                modes.insert(dir.clone(), mode);
+            }
+        }
+        let entries = fs::read_dir(&dir).into_iter().flatten().flatten();
+        pending.extend(
+            entries
+                .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
+                .map(|entry| entry.path()),
+        );
+    }
+    modes
+}
+
+/// Read a file even if its mode denies that to its owner. The mode is put back.
+fn read_file(path: &Path, metadata: &fs::Metadata) -> io::Result<Vec<u8>> {
+    match fs::read(path) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            let mode = metadata.permissions().mode();
+            fs::set_permissions(path, Permissions::from_mode(mode | 0o400))?;
+            let data = fs::read(path);
+            fs::set_permissions(path, metadata.permissions())?;
+            data
+        }
+        result => result,
+    }
+}
+
+/// Archive `rootfs_dir` and embed `manifest`, completed with what was left out.
+/// `dir_modes` has the real mode of directories that `unlock_dirs` changed.
 pub fn tar_fs(
     rootfs_dir: &Path,
     tar_path: &Path,
-    fw2tar_metadata: &Metadata,
-    extractor_name: &str,
-    incomplete: Vec<String>,
+    manifest: Manifest,
+    dir_modes: &HashMap<PathBuf, u32>,
 ) -> io::Result<(usize, Manifest)> {
     // Only root, real or fakeroot, can give extracted files their owner. For
     // anyone else every file belongs to the caller, which says nothing about
     // the firmware, so record root instead of leaking the caller's ids.
     let keep_owners = geteuid().is_root();
-    tar_fs_impl(
-        rootfs_dir,
-        tar_path,
-        fw2tar_metadata,
-        extractor_name,
-        incomplete,
-        keep_owners,
-    )
+    tar_fs_impl(rootfs_dir, tar_path, manifest, dir_modes, keep_owners)
 }
 
 fn tar_fs_impl(
     rootfs_dir: &Path,
     tar_path: &Path,
-    fw2tar_metadata: &Metadata,
-    extractor_name: &str,
-    incomplete: Vec<String>,
+    mut manifest: Manifest,
+    dir_modes: &HashMap<PathBuf, u32>,
     keep_owners: bool,
 ) -> io::Result<(usize, Manifest)> {
     let mut tar_entry_count = 0;
@@ -170,7 +205,7 @@ fn tar_fs_impl(
 
         if is_extraction_artifact(rootfs_dir, entry.path(), entry.file_type().is_dir()) {
             let path = path_in_rootfs(entry.path());
-            log::info!("{extractor_name}: leaving out {path}, made by the extractor");
+            log::info!("leaving out {path}, made by the extractor");
             extractor_dirs.lock().unwrap().push(path);
             return false;
         }
@@ -187,9 +222,13 @@ fn tar_fs_impl(
         .into_iter()
         .filter_entry(should_add_to_tar)
     {
-        let Ok(entry) = entry else { continue };
-        let Ok(metadata) = entry.metadata() else {
-            continue;
+        let (entry, metadata) = match entry.and_then(|e| e.metadata().map(|m| (e, m))) {
+            Ok(found) => found,
+            Err(e) => {
+                eprintln!("fw2tar:   files are missing: {e}");
+                manifest.incomplete.push(e.to_string());
+                continue;
+            }
         };
 
         let rel_path: PathBuf = entry.path().components().skip(prefix_to_skip).collect();
@@ -201,14 +240,17 @@ fn tar_fs_impl(
         }
 
         let data = if metadata.is_file() {
-            fs::read(entry.path())?
+            read_file(entry.path(), &metadata)?
         } else {
             Vec::new()
         };
 
         let mut header = tar::Header::new_gnu();
         header.set_metadata_in_mode(&metadata, tar::HeaderMode::Deterministic);
-        header.set_mode(metadata.permissions().mode());
+        header.set_mode(match dir_modes.get(entry.path()) {
+            Some(mode) => *mode,
+            None => metadata.permissions().mode(),
+        });
 
         // Deterministic mode zeroes the owner.
         let (uid, gid) = if keep_owners {
@@ -257,12 +299,7 @@ fn tar_fs_impl(
 
     let mut encoder = tar.into_inner()?;
 
-    let mut manifest = Manifest::new(
-        fw2tar_metadata.clone(),
-        extractor_name,
-        removed_devices.into_inner().unwrap(),
-    );
-    manifest.incomplete = incomplete;
+    manifest.devices = removed_devices.into_inner().unwrap();
     manifest.extractor_dirs = extractor_dirs.into_inner().unwrap();
 
     write_manifest_trailer(&mut encoder, &manifest)?;
@@ -338,15 +375,15 @@ pub fn parse_manifest_trailer(decompressed: &[u8]) -> Option<Manifest> {
 #[cfg(test)]
 mod tests {
     use super::{
-        append_manifest_trailer, parse_manifest_trailer, tar_fs_impl, write_manifest_trailer,
-        Compression, DeviceKind, File, GzEncoder, RemovedDevice,
+        append_manifest_trailer, parse_manifest_trailer, tar_fs_impl, unlock_dirs,
+        write_manifest_trailer, Compression, DeviceKind, File, GzEncoder, RemovedDevice,
     };
     use crate::metadata::{Manifest, Metadata, SecondaryFilesystem, MANIFEST_VERSION};
     use std::fs;
     use std::io::{Read, Write};
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::{symlink, MetadataExt};
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
     use std::path::Path;
 
     type Entries = Vec<(Vec<u8>, tar::Header)>;
@@ -355,8 +392,9 @@ mod tests {
     fn archive(root: &Path, keep_owners: bool) -> (Manifest, Entries) {
         let out = tempfile::tempdir().unwrap();
         let path = out.path().join("rootfs.tar.gz");
-        let input = sample_manifest().input;
-        let (_, manifest) = tar_fs_impl(root, &path, &input, "unblob", vec![], keep_owners).unwrap();
+        let modes = unlock_dirs(root);
+        let manifest = Manifest::new(sample_manifest().input, "unblob", vec![]);
+        let (_, manifest) = tar_fs_impl(root, &path, manifest, &modes, keep_owners).unwrap();
         let gz = flate2::read::MultiGzDecoder::new(File::open(&path).unwrap());
         let entries = tar::Archive::new(gz)
             .entries()
@@ -521,6 +559,28 @@ mod tests {
         let expected: [&[u8]; 4] = [b"./", b"./caf\xe8/", b"./caf\xe9/", b"./link"];
         assert_eq!(paths, expected);
         assert_eq!(*entries[3].1.link_name_bytes().unwrap(), *b"caf\xe9");
+    }
+
+    #[test]
+    fn entries_nobody_may_read_are_archived_with_their_mode() {
+        let root = tempfile::tempdir().unwrap();
+        populate(root.path(), &["locked/inner"], &["shadow", "locked/inner/f"]);
+        for name in ["shadow", "locked/inner/f", "locked/inner", "locked"] {
+            let locked = fs::Permissions::from_mode(0o000);
+            fs::set_permissions(root.path().join(name), locked).unwrap();
+        }
+
+        let (manifest, entries) = archive(root.path(), false);
+        assert_eq!(
+            names(&entries),
+            ["./", "./locked/", "./locked/inner/", "./locked/inner/f", "./shadow"]
+        );
+        for (path, header) in &entries[1..] {
+            assert_eq!(header.mode().unwrap() & 0o7777, 0, "{path:?}");
+        }
+        assert!(manifest.incomplete.is_empty());
+        let shadow = fs::metadata(root.path().join("shadow")).unwrap();
+        assert_eq!(shadow.mode() & 0o7777, 0);
     }
 
     #[test]

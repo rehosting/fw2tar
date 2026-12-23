@@ -5,7 +5,9 @@ mod error;
 pub mod extractors;
 pub mod metadata;
 
-use analysis::{extract_and_process, extractor_log_path, ExtractionResult};
+use analysis::{
+    extract_and_process, extractor_log_path, ExtractProcessError, ExtractionResult,
+};
 pub use error::Fw2tarError;
 use metadata::{Manifest, Metadata, SecondaryFilesystem};
 
@@ -136,7 +138,10 @@ pub fn main(args: args::Args) -> Result<(BestExtractor, PathBuf, bool), Fw2tarEr
                     &results,
                     &metadata,
                 ) {
-                    log::info!("{} error: {e}", extractor.name());
+                    // Finding nothing is normal, and was already reported.
+                    if !matches!(e, ExtractProcessError::FailToFind) {
+                        eprintln!("fw2tar:   {} failed: {e}", extractor.name());
+                    }
                 }
             });
         }
