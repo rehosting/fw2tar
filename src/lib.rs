@@ -8,6 +8,7 @@ pub mod metadata;
 
 use analysis::{extract_and_process, extractor_log_path, ExtractProcessError, ExtractionResult};
 pub use error::Fw2tarError;
+use kernel::{RootfsModules, Search};
 use metadata::{Manifest, Metadata, SecondaryFilesystem};
 
 use std::cmp::Reverse;
@@ -38,6 +39,12 @@ fn default_output_base(firmware: &Path) -> PathBuf {
 fn rootfs_archive_path(output_base: &Path) -> PathBuf {
     let file_name = output_base.file_name().unwrap().to_string_lossy();
     output_base.with_file_name(format!("{}.rootfs.tar.gz", file_name))
+}
+
+/// Where the kernel goes: `<base>.kernel.tar.gz`, next to the root filesystem.
+fn kernel_archive_path(output_base: &Path) -> PathBuf {
+    let file_name = output_base.file_name().unwrap().to_string_lossy();
+    output_base.with_file_name(format!("{file_name}.kernel.tar.gz"))
 }
 
 /// Path for a secondary root-like filesystem (index >= 1) when `--primary-limit`
@@ -95,6 +102,15 @@ pub fn main(args: args::Args) -> Result<(BestExtractor, PathBuf, bool), Fw2tarEr
         return Err(Fw2tarError::OutputExists(selected_output_path));
     }
 
+    let kernel_path = kernel_archive_path(&output);
+    if args.kernel && kernel_path.exists() {
+        if !args.force {
+            return Err(Fw2tarError::OutputExists(kernel_path));
+        }
+        // If no kernel is found now, an old one must not be mistaken for it.
+        fs::remove_file(&kernel_path).map_err(|e| Fw2tarError::OutputRemove(kernel_path.clone(), e))?;
+    }
+
     let metadata = Metadata {
         input_hash: analysis::sha1_file(&args.firmware).unwrap_or_default(),
         file: args.firmware.display().to_string(),
@@ -120,8 +136,13 @@ pub fn main(args: args::Args) -> Result<(BestExtractor, PathBuf, bool), Fw2tarEr
     );
 
     let results: Mutex<Vec<ExtractionResult>> = Mutex::new(Vec::new());
+    let kernel_search = args.kernel.then(|| Mutex::new(Search::default()));
 
     thread::scope(|threads| -> Result<(), Fw2tarError> {
+        if let Some(search) = &kernel_search {
+            threads.spawn(|| kernel::attempt(search, |search| search.firmware(&args.firmware)));
+        }
+
         for extractor_name in &extractors {
             let extractor = extractors::get_extractor(extractor_name)
                 .ok_or_else(|| Fw2tarError::InvalidExtractor(extractor_name.clone()))?;
@@ -136,6 +157,7 @@ pub fn main(args: args::Args) -> Result<(BestExtractor, PathBuf, bool), Fw2tarEr
                     args.primary_limit,
                     &results,
                     &metadata,
+                    kernel_search.as_ref(),
                 ) {
                     // Finding nothing is normal, and was already reported.
                     if !matches!(e, ExtractProcessError::FailToFind) {
@@ -152,6 +174,7 @@ pub fn main(args: args::Args) -> Result<(BestExtractor, PathBuf, bool), Fw2tarEr
     let mut best_results: Vec<_> = results.iter().filter(|&res| res.index == 0).collect();
 
     if best_results.is_empty() {
+        write_kernel(kernel_search, &kernel_path, &metadata, RootfsModules::default());
         return Ok((BestExtractor::None, selected_output_path, false));
     }
 
@@ -240,6 +263,13 @@ pub fn main(args: args::Args) -> Result<(BestExtractor, PathBuf, bool), Fw2tarEr
         write_manifest_sidecar(manifest, sec_path);
     }
 
+    write_kernel(
+        kernel_search,
+        &kernel_path,
+        &metadata,
+        best_result.modules.clone(),
+    );
+
     // The per-candidate `<base>.<extractor>.<index>.tar.gz` archives are part of
     // the output contract and are deliberately kept. Only the per-extractor logs
     // are intermediate scratch to sweep up on success. The winner's log stays if
@@ -251,6 +281,22 @@ pub fn main(args: args::Args) -> Result<(BestExtractor, PathBuf, bool), Fw2tarEr
     cleanup_extractor_logs(&finished, &output, args.loud);
 
     Ok((result, selected_output_path, timed_out))
+}
+
+/// Write what the kernel search found. The root filesystem is the main result,
+/// so a problem here is reported and nothing more.
+fn write_kernel(
+    search: Option<Mutex<Search>>,
+    path: &Path,
+    metadata: &Metadata,
+    modules: RootfsModules,
+) {
+    let Some(search) = search else { return };
+    match kernel::write(search, path, metadata, modules) {
+        Ok(Some(index)) => eprintln!("fw2tar: {}, archive at {path:?}", index.summary()),
+        Ok(None) => eprintln!("fw2tar: no kernel found"),
+        Err(e) => eprintln!("fw2tar: cannot write the kernel archive: {e}"),
+    }
 }
 
 /// Remove the per-extractor `<base>.<extractor>.log` files left next to the
@@ -326,6 +372,7 @@ mod tests {
             path: PathBuf::new(),
             timed_out: false,
             manifest: Manifest::new(input, extractor, Vec::new()),
+            modules: RootfsModules::default(),
         }
     }
 

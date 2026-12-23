@@ -17,6 +17,9 @@ pub enum Fw2tarError {
     #[error("Output file ({0:?}) already exists. Use --force to overwrite.")]
     OutputExists(PathBuf),
 
+    #[error("Failed to remove old output file ({0:?}): {1}")]
+    OutputRemove(PathBuf, io::Error),
+
     #[error("Failed to write output archive ({0:?}): {1}")]
     OutputWrite(PathBuf, io::Error),
 }

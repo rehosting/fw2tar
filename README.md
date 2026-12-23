@@ -50,6 +50,9 @@ extractor is written alongside the primary as `firmware.<N>.rootfs.tar.gz`
 manifest lists them under `secondary_filesystems` so a consumer can discover the
 full set without hardcoding filenames.
 
+With `--kernel`, fw2tar also looks for the kernel and its device trees and writes them
+to `firmware.kernel.tar.gz`. [docs/kernel.md](docs/kernel.md) describes that archive.
+
 The exit status is 0 when an archive was made, 1 for a usage or setup error, 2 when no
 extractor found a root filesystem, and 3 when the only extraction that did was cut
 short by `--timeout`. The archive is still written in the last case, but files are

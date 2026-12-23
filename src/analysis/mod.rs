@@ -12,6 +12,7 @@ pub mod find_linux_filesystems;
 
 use crate::archive::{tar_fs, unlock_dirs};
 use crate::extractors::{ExtractError, Extractor};
+use crate::kernel::{self, RootfsModules, Search};
 use crate::metadata::{Manifest, Metadata};
 use find_linux_filesystems::find_linux_filesystems;
 
@@ -31,6 +32,8 @@ pub struct ExtractionResult {
     /// extractor, stripped device nodes). Re-emitted as the sidecar for the
     /// winning result.
     pub manifest: Manifest,
+    /// Read only when looking for the kernel.
+    pub modules: RootfsModules,
 }
 
 #[derive(Error, Debug)]
@@ -60,6 +63,7 @@ pub fn extract_and_process(
     primary_limit: usize,
     results: &Mutex<Vec<ExtractionResult>>,
     metadata: &Metadata,
+    kernel_search: Option<&Mutex<Search>>,
 ) -> Result<(), ExtractProcessError> {
     let extractor_name = extractor.name();
 
@@ -93,6 +97,13 @@ pub fn extract_and_process(
     };
 
     let rootfs_choices = find_linux_filesystems(extract_dir, None, extractor_name);
+
+    if let Some(search) = kernel_search {
+        let roots: Vec<_> = rootfs_choices.iter().map(|fs| fs.path.clone()).collect();
+        kernel::attempt(search, |search| {
+            search.extraction(extract_dir, extractor_name, &roots)
+        });
+    }
 
     if rootfs_choices.is_empty() {
         eprintln!("fw2tar:   {extractor_name} {ended} in {elapsed:.1}s — no Linux filesystem found");
@@ -142,6 +153,10 @@ pub fn extract_and_process(
             path: tar_path,
             timed_out: extraction.timed_out,
             manifest,
+            modules: match kernel_search {
+                Some(_) => RootfsModules::read(&fs.path),
+                None => RootfsModules::default(),
+            },
         });
     }
 

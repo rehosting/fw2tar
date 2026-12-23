@@ -27,6 +27,10 @@ pub struct Args {
     #[arg(long, default_value_t = 1, alias("primary_limit"))]
     pub primary_limit: usize,
 
+    /// Also look for the kernel and its device trees, and write what is found to <output>.kernel.tar.gz
+    #[arg(long)]
+    pub kernel: bool,
+
     /// Overwrite existing output file
     #[arg(long)]
     pub force: bool,
