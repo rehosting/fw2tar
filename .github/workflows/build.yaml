@@ -14,6 +14,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: cargo test
         run: cargo test --locked
+      - name: host wrapper
+        run: ./tests/wrapper/run.sh
 
   # Validate that the Nix image (fw2tar + unblob + binwalk v2/v3 + extractor
   # toolchain) builds — but do not push per-PR images to Harbor. Pushing happens
