@@ -1,6 +1,6 @@
 use std::io;
 use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -52,6 +52,32 @@ pub enum ExtractError {
     Failed(i32),
 }
 
+/// What an extractor said about a run that left something to look at.
+#[derive(Debug, Default)]
+pub struct Extraction {
+    pub failures: Vec<Failure>,
+}
+
+/// A step that failed while unpacking into `output_dir`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Failure {
+    pub output_dir: PathBuf,
+    pub reason: String,
+}
+
+impl Extraction {
+    /// Why the filesystem found at `rootfs` may be incomplete: the failures of
+    /// the steps that produced it. Failures elsewhere, such as in an archive
+    /// inside the rootfs or in another partition, do not affect it.
+    pub fn problems_with(&self, rootfs: &Path) -> Vec<String> {
+        self.failures
+            .iter()
+            .filter(|failure| rootfs.starts_with(&failure.output_dir))
+            .map(|failure| failure.reason.clone())
+            .collect()
+    }
+}
+
 pub trait Extractor: Sync {
     fn name(&self) -> &'static str;
 
@@ -61,7 +87,7 @@ pub trait Extractor: Sync {
         extract_dir: &Path,
         log_file: &Path,
         verbose: bool,
-    ) -> Result<(), ExtractError>;
+    ) -> Result<Extraction, ExtractError>;
 
     fn cmd_output_to_result(&self, output: Output, timed_out: bool, verbose: bool) -> Result<(), ExtractError> {
         if output.status.success() {

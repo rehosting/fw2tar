@@ -64,6 +64,11 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extractor_dirs: Vec<String>,
 
+    /// Why the archive may be missing files, e.g. "jefferson exited with code 1".
+    /// Absent when the extractor reported no problem with this filesystem.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incomplete: Vec<String>,
+
     /// Secondary root-like filesystems this run produced from the *same*
     /// (winning) extractor, populated only on the primary's manifest when
     /// `--primary-limit` is raised above 1. Empty for the common single-rootfs
@@ -84,6 +89,7 @@ impl Manifest {
             extractor: extractor.to_string(),
             devices,
             extractor_dirs: Vec::new(),
+            incomplete: Vec::new(),
             secondary_filesystems: Vec::new(),
         }
     }

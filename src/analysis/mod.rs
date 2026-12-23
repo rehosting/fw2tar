@@ -75,7 +75,7 @@ pub fn extract_and_process(
 
     let start_time = Instant::now();
 
-    extractor
+    let extraction = extractor
         .extract(in_file, extract_dir, &log_file, verbose)
         .map_err(ExtractProcessError::ExtractFail)?;
 
@@ -110,8 +110,14 @@ pub fn extract_and_process(
             out_file_base.with_file_name(format!("{}.{extractor_name}.{i}.tar.gz", file_name))
         };
 
-        let (file_node_count, manifest) = tar_fs(&fs.path, &tar_path, metadata, extractor_name)
-            .map_err(ExtractProcessError::TarFail)?;
+        let incomplete = extraction.problems_with(&fs.path);
+        for problem in &incomplete {
+            eprintln!("fw2tar:   {extractor_name}: files may be missing: {problem}");
+        }
+
+        let (file_node_count, manifest) =
+            tar_fs(&fs.path, &tar_path, metadata, extractor_name, incomplete)
+                .map_err(ExtractProcessError::TarFail)?;
         let archive_hash = sha1_file(&tar_path).map_err(ExtractProcessError::HashFail)?;
 
         results.lock().unwrap().push(ExtractionResult {

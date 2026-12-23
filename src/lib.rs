@@ -215,8 +215,13 @@ pub fn main(args: args::Args) -> Result<(BestExtractor, PathBuf), Fw2tarError> {
 
     // The per-candidate `<base>.<extractor>.<index>.tar.gz` archives are part of
     // the output contract and are deliberately kept. Only the per-extractor logs
-    // are intermediate scratch to sweep up on success.
-    cleanup_extractor_logs(&extractors, &output, args.loud);
+    // are intermediate scratch to sweep up on success. The winner's log stays if
+    // files may be missing: it says what went wrong.
+    let finished: Vec<_> = extractors
+        .into_iter()
+        .filter(|name| primary_manifest.incomplete.is_empty() || name != winning_extractor)
+        .collect();
+    cleanup_extractor_logs(&finished, &output, args.loud);
 
     Ok((result, selected_output_path))
 }

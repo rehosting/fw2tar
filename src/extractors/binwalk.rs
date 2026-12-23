@@ -1,4 +1,4 @@
-use super::{get_timeout, ExtractError, Extractor};
+use super::{get_timeout, ExtractError, Extraction, Extractor};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -17,7 +17,7 @@ impl Extractor for BinwalkExtractor {
         extract_dir: &Path,
         log_file: &Path,
         verbose: bool,
-    ) -> Result<(), ExtractError> {
+    ) -> Result<Extraction, ExtractError> {
         let mut child = Command::new("python3")
             .args(&["-m", "binwalk"])
             .args(&["--run-as=root", "--preserve-symlinks", "-eM"])
@@ -40,6 +40,9 @@ impl Extractor for BinwalkExtractor {
 
         let output = child.wait_with_output()?;
 
-        self.cmd_output_to_result(output, timed_out, verbose)
+        self.cmd_output_to_result(output, timed_out, verbose)?;
+
+        // binwalk does not say when a tool it ran failed.
+        Ok(Extraction::default())
     }
 }

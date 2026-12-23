@@ -1,4 +1,4 @@
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Cursor, Write};
 use std::iter;
@@ -112,6 +112,7 @@ pub fn tar_fs(
     tar_path: &Path,
     fw2tar_metadata: &Metadata,
     extractor_name: &str,
+    incomplete: Vec<String>,
 ) -> io::Result<(usize, Manifest)> {
     // Only root, real or fakeroot, can give extracted files their owner. For
     // anyone else every file belongs to the caller, which says nothing about
@@ -122,6 +123,7 @@ pub fn tar_fs(
         tar_path,
         fw2tar_metadata,
         extractor_name,
+        incomplete,
         keep_owners,
     )
 }
@@ -131,6 +133,7 @@ fn tar_fs_impl(
     tar_path: &Path,
     fw2tar_metadata: &Metadata,
     extractor_name: &str,
+    incomplete: Vec<String>,
     keep_owners: bool,
 ) -> io::Result<(usize, Manifest)> {
     let mut tar_entry_count = 0;
@@ -190,13 +193,12 @@ fn tar_fs_impl(
         };
 
         let rel_path: PathBuf = entry.path().components().skip(prefix_to_skip).collect();
-        let entry_path = format!("./{}", rel_path.display());
-
-        let entry_path = if !entry_path.ends_with('/') && metadata.is_dir() {
-            format!("{entry_path}/")
-        } else {
-            entry_path
-        };
+        // Built from bytes: file names need not be UTF-8.
+        let mut entry_path = OsString::from("./");
+        entry_path.push(&rel_path);
+        if metadata.is_dir() && !rel_path.as_os_str().is_empty() {
+            entry_path.push("/");
+        }
 
         let data = if metadata.is_file() {
             fs::read(entry.path())?
@@ -226,7 +228,7 @@ fn tar_fs_impl(
             header.set_groupname("root")?;
         }
 
-        if entry_path == "./" {
+        if rel_path.as_os_str().is_empty() {
             header.set_mode(0o755);
         }
 
@@ -260,6 +262,7 @@ fn tar_fs_impl(
         extractor_name,
         removed_devices.into_inner().unwrap(),
     );
+    manifest.incomplete = incomplete;
     manifest.extractor_dirs = extractor_dirs.into_inner().unwrap();
 
     write_manifest_trailer(&mut encoder, &manifest)?;
@@ -341,7 +344,9 @@ mod tests {
     use crate::metadata::{Manifest, Metadata, SecondaryFilesystem, MANIFEST_VERSION};
     use std::fs;
     use std::io::{Read, Write};
-    use std::os::unix::fs::MetadataExt;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{symlink, MetadataExt};
     use std::path::Path;
 
     type Entries = Vec<(Vec<u8>, tar::Header)>;
@@ -351,7 +356,7 @@ mod tests {
         let out = tempfile::tempdir().unwrap();
         let path = out.path().join("rootfs.tar.gz");
         let input = sample_manifest().input;
-        let (_, manifest) = tar_fs_impl(root, &path, &input, "unblob", keep_owners).unwrap();
+        let (_, manifest) = tar_fs_impl(root, &path, &input, "unblob", vec![], keep_owners).unwrap();
         let gz = flate2::read::MultiGzDecoder::new(File::open(&path).unwrap());
         let entries = tar::Archive::new(gz)
             .entries()
@@ -499,6 +504,23 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn names_that_are_not_utf8_stay_distinct() {
+        let root = tempfile::tempdir().unwrap();
+        let names: [&[u8]; 2] = [b"caf\xe8", b"caf\xe9"];
+        for name in names {
+            fs::create_dir(root.path().join(OsStr::from_bytes(name))).unwrap();
+        }
+        symlink(OsStr::from_bytes(b"caf\xe9"), root.path().join("link")).unwrap();
+
+        let (_, mut entries) = archive(root.path(), false);
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let paths: Vec<&[u8]> = entries.iter().map(|(path, _)| path.as_slice()).collect();
+        let expected: [&[u8]; 4] = [b"./", b"./caf\xe8/", b"./caf\xe9/", b"./link"];
+        assert_eq!(paths, expected);
+        assert_eq!(*entries[3].1.link_name_bytes().unwrap(), *b"caf\xe9");
     }
 
     #[test]
