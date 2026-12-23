@@ -80,7 +80,7 @@ assert_listing() {  # <label> <dir> <expected...>
 echo "[0] build synthetic fixtures (squashfs, two_squashfs_in_tar)"
 if in_image '
         set -e
-        python3 /tests/behavior/build_rootfs.py /work/rfs /work/expected.json >/dev/null
+        fakeroot python3 /tests/behavior/build_rootfs.py /work/rfs /work/expected.json >/dev/null
         /tests/behavior/make_images.sh /work/rfs /work/fixtures squashfs two_squashfs_in_tar >/dev/null
     '; then
     ok "fixtures built"

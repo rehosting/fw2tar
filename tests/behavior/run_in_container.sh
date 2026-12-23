@@ -96,8 +96,14 @@ EXPECTED="$WORK/expected.json"
 IMAGES="$WORK/images"
 mkdir -p "$WORK"
 
+# Building and packing share one fakeroot state, so that the images get the owners
+# that build_rootfs.py set.
+FAKEROOT_STATE="$WORK/fakeroot.state"
+: > "$FAKEROOT_STATE"
+as_root() { fakeroot -i "$FAKEROOT_STATE" -s "$FAKEROOT_STATE" -- "$@"; }
+
 echo "== building canonical rootfs and expectations =="
-"$BEHAVIOR/build_rootfs.py" "$ROOTFS_SRC" "$EXPECTED" || exit 1
+as_root "$BEHAVIOR/build_rootfs.py" "$ROOTFS_SRC" "$EXPECTED" || exit 1
 
 build_types=()
 for f in "${FIXTURES[@]}"; do
@@ -106,7 +112,7 @@ for f in "${FIXTURES[@]}"; do
     build_types+=("${type_for[$img]}")
 done
 echo "== building images: ${build_types[*]} =="
-"$BEHAVIOR/make_images.sh" "$ROOTFS_SRC" "$IMAGES" "${build_types[@]}" || exit 1
+as_root "$BEHAVIOR/make_images.sh" "$ROOTFS_SRC" "$IMAGES" "${build_types[@]}" || exit 1
 
 # Run one (fixture image, extractor) cell. Echoes the outcome category and, for a
 # 'diff', the mismatch count as "diff:N".
@@ -226,9 +232,9 @@ ART_EXPECTED="$WORK/expected_artifact.json"
 ART_IMAGES="$WORK/images_artifact"
 echo
 echo "== recursion-cruft gate (artifact embedded inside the rootfs) =="
-"$BEHAVIOR/build_rootfs.py" --embed-artifact "$ART_SRC" "$ART_EXPECTED" >/dev/null || exit 1
+as_root "$BEHAVIOR/build_rootfs.py" --embed-artifact "$ART_SRC" "$ART_EXPECTED" >/dev/null || exit 1
 mkdir -p "$ART_IMAGES"
-"$BEHAVIOR/make_images.sh" "$ART_SRC" "$ART_IMAGES" "${RECURSION_TYPES[@]}" >/dev/null || exit 1
+as_root "$BEHAVIOR/make_images.sh" "$ART_SRC" "$ART_IMAGES" "${RECURSION_TYPES[@]}" >/dev/null || exit 1
 for t in "${RECURSION_TYPES[@]}"; do
     img="$ART_IMAGES/rootfs.$t"
     [ -f "$img" ] || continue
@@ -249,6 +255,47 @@ for t in "${RECURSION_TYPES[@]}"; do
         else
             echo -e "${RED}RECURSION-CRUFT $t/$e: $n leaked/mismatched entr(y/ies)${END}"
             head -8 "$WORK/artifact_${t}_${e}.cruft" 2>/dev/null | while IFS= read -r l; do echo "    $l"; done
+            failures=$((failures+1))
+        fi
+    done
+done
+
+# ---- awkward-entries gate ----
+# Legal entries that used to be lost: names that look like extractor output, names
+# that are not UTF-8, files and directories nobody may read. The number is the
+# expected mismatch count, as in EXPECT.
+declare -A AWKWARD_EXPECT=(
+    [squashfs/unblob]=0 [squashfs/binwalk]=0 [squashfs/binwalkv3]=0
+    [ext4/unblob]=0
+    [jffs2/unblob]=0
+    [cpio/unblob]=0     [cpio/binwalk]=0
+    [tar/unblob]=0      [tar/binwalk]=0      [tar/binwalkv3]=0
+)
+AWK_SRC="$WORK/rootfs_awkward"
+AWK_EXPECTED="$WORK/expected_awkward.json"
+AWK_IMAGES="$WORK/images_awkward"
+echo
+echo "== awkward-entries gate =="
+as_root "$BEHAVIOR/build_rootfs.py" --awkward "$AWK_SRC" "$AWK_EXPECTED" >/dev/null || exit 1
+as_root "$BEHAVIOR/make_images.sh" "$AWK_SRC" "$AWK_IMAGES" squashfs ext4 jffs2 cpio tar >/dev/null || exit 1
+for t in squashfs ext4 jffs2 cpio tar; do
+    for e in "${EXTRACTORS[@]}"; do
+        cell="$t/$e"
+        [ -n "${AWKWARD_EXPECT[$cell]:-}" ] || continue
+        outdir="$WORK/out_awkward_${t}_${e}"; mkdir -p "$outdir"
+        fakeroot_fw2tar "$AWK_IMAGES/rootfs.$t" --output "$outdir/awk" --extractors "$e" \
+            --timeout 120 --force >"$WORK/awkward_${t}_${e}.log" 2>&1
+        n=none
+        if [ -f "$outdir/awk.rootfs.tar.gz" ]; then
+            n="$("$BEHAVIOR/check_behavior.py" --tar "$outdir/awk.rootfs.tar.gz" \
+                  --expected "$AWK_EXPECTED" --name "$cell" --strict-extras --report \
+                  2>"$WORK/awkward_${t}_${e}.diff")"
+        fi
+        if [ "$n" = "${AWKWARD_EXPECT[$cell]}" ]; then
+            echo -e "${GREEN}awkward $cell: $n mismatches, as expected${END}"
+        else
+            echo -e "${RED}AWKWARD $cell: expected ${AWKWARD_EXPECT[$cell]} mismatches, got $n${END}"
+            head -20 "$WORK/awkward_${t}_${e}.diff" 2>/dev/null
             failures=$((failures+1))
         fi
     done

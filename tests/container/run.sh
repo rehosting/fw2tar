@@ -141,7 +141,7 @@ echo "[4] running the fw2tar script extracts a real image to a rootfs tarball"
 docker run --rm -u "$UID_GID" -v "$WORK:/work" -v "$TESTS_DIR:/tests:ro" \
     --entrypoint bash "$IMAGE" -c '
         set -e
-        python3 /tests/behavior/build_rootfs.py /work/rfs /work/expected.json >/dev/null
+        fakeroot python3 /tests/behavior/build_rootfs.py /work/rfs /work/expected.json >/dev/null
         mksquashfs /work/rfs /work/fw.squashfs -all-root -noappend >/dev/null
         fakeroot_fw2tar /work/fw.squashfs >/dev/null 2>&1 || true
     ' >/dev/null 2>&1
