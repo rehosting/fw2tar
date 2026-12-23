@@ -166,7 +166,8 @@
               bzip2
               xz
               zstd
-              lz4
+              # The image takes the first output, which is without the program.
+              (lib.getBin lz4)
               lzop
               lziprecover
               gnutar
