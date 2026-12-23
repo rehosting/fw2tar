@@ -22,7 +22,16 @@ for each entry:
 | **setuid / setgid / sticky** bits | `4755`, `2755`, `1777`, … | `f430f092` "Preserve suid/sgid/sticky bits" |
 | Symlinks — **relative and absolute** | absolute links kept verbatim | `6f0ba150` "Allow absolute symlinks" |
 | Executable bit (drives rootfs detection) | `find_linux_filesystems` counts these | — |
-| Ownership (uid/gid) | preserved where the source carries it | UBI/yaffs patches `9fb1a7a7`, `f4b92c90` |
+| Ownership (uid/gid) | preserved where the source carries it and the extractor restores it; `0:0` when fw2tar runs without fakeroot or root | UBI/yaffs patches `9fb1a7a7`, `f4b92c90` |
+| Names | kept byte for byte, also when they are not UTF-8 | cpio, ext and jffs2 handlers, jefferson patch |
+
+Only what an extractor made is left out: a directory unpacked next to its source
+file, and what binwalk v2 carves into its own output directory. Firmware files that
+merely have such a name are kept. The manifest lists the former as `extractor_dirs`.
+
+An archive that may be missing files says why under `incomplete` in the manifest.
+fw2tar exits with 3 if that is because of `--timeout` and no extractor finished; it
+prints a warning and exits with 0 if a tool failed part way.
 
 Device nodes are intentionally **stripped** (an unprivileged tar can't `mknod`); see
 issue #53 for the open question of making that non-lossy.
