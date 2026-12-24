@@ -246,6 +246,13 @@ All three extractors are now clean on both `squashfs` and `ext4` carriers
 Enumerated empirically by running each extractor directly and confirming every
 recursion-dir name it emits matches a rule above.
 
+### Busy-machine gate (binwalk v3)
+
+binwalk 3.1.0 as released can exit with 0 before it has looked at the input, or before it
+has looked at what it extracted, if its threads have to wait for a CPU. The flake patches
+that (`nix/patches/binwalk3-wait-for-results.patch`). The gate runs binwalk v3 60 times,
+six at a time on one CPU, and every run must have analysed the same number of files.
+
 ### Caveats / gaps
 
 - **Issue #52 ("everything → 0700").** A *clean* synthetic ext4 never reproduced the

@@ -67,9 +67,17 @@
 
           # binwalk v3 (Rust) owns the `binwalk` binary. It puts its own tools
           # first on PATH; give it the jefferson that unblob patches.
-          binwalkV3 = pkgs.binwalk.override {
-            inherit (unblob.legacyPackages.${system}) jefferson;
-          };
+          binwalkV3 =
+            (pkgs.binwalk.override {
+              inherit (unblob.legacyPackages.${system}) jefferson;
+            }).overrideAttrs
+              (old: {
+                patches = (old.patches or [ ]) ++ [
+                  # On a busy machine it could exit with 0 before it had looked at
+                  # the input.
+                  ./nix/patches/binwalk3-wait-for-results.patch
+                ];
+              });
 
           # Python interpreter for binwalk v2. binwalk v2 is the
           # binwalk2 module and is pinned to <=3.11 (it imports `imp`).

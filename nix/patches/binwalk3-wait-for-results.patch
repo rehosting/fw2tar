@@ -1,0 +1,66 @@
+Wait for every result before exiting.
+
+The main loop ended when no file was queued and ThreadPool::active_count() was 0.
+That count is also 0 before a thread has picked up a job, so on a busy machine
+binwalk could exit with status 0 before it had looked at the input at all. It is 0
+again once a job has sent its results, so those could be dropped too, and with them
+the recursion into whatever had just been extracted.
+
+Count the results that are still due instead, and sleep until one arrives rather than
+poll. A worker that panics ends the whole process, so every job either sends its
+results or stops binwalk.
+
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -146,11 +146,16 @@
+ 
+     /*
+      * Main loop.
+-     * Loop until all pending thread jobs are complete and there are no more files in the queue.
++     * Loop until the results of all jobs have been received and there are no more files in the queue.
++     *
++     * Do not use workers.active_count() for this: it is still 0 for a job that no thread has picked
++     * up yet, and 0 again for a job whose results are waiting in the channel.
+      */
+-    while !target_files.is_empty() || workers.active_count() > 0 {
++    let mut pending_results: usize = 0;
++
++    while !target_files.is_empty() || pending_results > 0 {
+         // If there are files waiting to be analyzed and there is at least one free thread in the pool
+-        if !target_files.is_empty() && workers.active_count() < workers.max_count() {
++        if !target_files.is_empty() && pending_results < workers.max_count() {
+             // Get the next file path from the target_files queue
+             let target_file = target_files
+                 .pop_front()
+@@ -164,13 +169,15 @@
+                 cliargs.extract,
+                 worker_tx.clone(),
+             );
++            pending_results += 1;
+         }
+ 
+-        // Don't spin CPU cycles if there is no backlog of files to analyze
+-        if target_files.is_empty() {
+-            let sleep_time = time::Duration::from_millis(1);
+-            thread::sleep(sleep_time);
+-        }
++        // Don't spin CPU cycles if no other file can be started before a worker is done
++        let wait_time = if target_files.is_empty() || pending_results >= workers.max_count() {
++            time::Duration::from_millis(100)
++        } else {
++            time::Duration::ZERO
++        };
+ 
+         // Some debug info on analysis progress
+         if last_progress_interval.elapsed().as_secs() >= PROGRESS_INTERVAL {
+@@ -184,7 +191,9 @@
+         }
+ 
+         // Get response from a worker thread, if any
+-        if let Ok(results) = worker_rx.try_recv() {
++        if let Ok(results) = worker_rx.recv_timeout(wait_time) {
++            pending_results -= 1;
++
+             // Keep a tally of how many files have been analyzed
+             file_count += 1;
+ 

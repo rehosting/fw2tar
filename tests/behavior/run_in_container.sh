@@ -309,6 +309,35 @@ for t in squashfs ext4 jffs2 cpio tar; do
     done
 done
 
+# ---- busy-machine gate ----
+# binwalk v3 as released could exit with 0 before it had looked at the input, or drop
+# what it had found, when its threads had to wait for a CPU. Put several on one CPU and
+# compare what each one logged: an entry for every file, so it must be the same each time.
+if want_fixture squashfs && [ -f "$IMAGES/rootfs.squashfs" ]; then
+    echo
+    echo "== busy-machine gate =="
+    busy="$WORK/busy"; mkdir -p "$busy"
+    cpu="$(taskset -cp $$)"; cpu="${cpu##*: }"; cpu="${cpu%%[-,]*}"  # the first allowed one
+    runs=60
+    seq "$runs" | xargs -P 6 -I{} taskset -c "$cpu" \
+        binwalk -eM -q --log "$busy/{}.log" -C "$busy/{}" "$IMAGES/rootfs.squashfs"
+    full=0; counts=()
+    for i in $(seq "$runs"); do
+        c="$(grep -c '"file_path"' "$busy/$i.log" 2>/dev/null)"
+        counts+=("${c:-0}")
+        [ "${c:-0}" -gt "$full" ] && full="$c"
+    done
+    short=0
+    for c in "${counts[@]}"; do [ "$c" -eq "$full" ] || short=$((short+1)); done
+    if [ "$full" -gt 1 ] && [ "$short" -eq 0 ]; then
+        echo -e "${GREEN}busy-machine squashfs/binwalkv3: $runs runs, $full files analysed in each${END}"
+    else
+        echo -e "${RED}BUSY-MACHINE squashfs/binwalkv3: $short of $runs runs stopped early (at most $full files analysed)${END}"
+        failures=$((failures+1))
+    fi
+    chmod -R u+rwX "$busy"; rm -rf "$busy"
+fi
+
 echo
 if [ "$failures" -eq 0 ]; then
     echo -e "${GREEN}behavior: matrix matches expectations${END}"
