@@ -57,10 +57,12 @@ pub enum ExtractError {
 
 /// The last line of what a program printed, which for Python is the exception.
 fn reason(stderr: &str) -> String {
-    match stderr.lines().rev().find(|line| !line.trim().is_empty()) {
-        Some(line) => format!(": {}", line.trim().chars().take(200).collect::<String>()),
-        None => String::new(),
-    }
+    last_line(stderr).map_or_else(String::new, |line| format!(": {line}"))
+}
+
+fn last_line(stderr: &str) -> Option<String> {
+    let line = stderr.lines().rev().find(|line| !line.trim().is_empty())?;
+    Some(line.trim().chars().take(200).collect())
 }
 
 /// What an extractor said about a run that left something to look at.
@@ -69,6 +71,9 @@ pub struct Extraction {
     /// Stopped by `--timeout`, so anything may be missing.
     pub timed_out: bool,
     pub failures: Vec<Failure>,
+    /// The last thing it printed as an error. That may be about any file, so it only
+    /// matters if there is no rootfs.
+    pub complaint: Option<String>,
 }
 
 /// A step that failed while unpacking into `output_dir`.

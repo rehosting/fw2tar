@@ -46,8 +46,8 @@ impl Extractor for UnblobExtractor {
             });
 
         Ok(Extraction {
-            timed_out: false,
             failures,
+            ..Default::default()
         })
     }
 }
@@ -205,8 +205,8 @@ mod tests {
         let failures = parse_report(REPORT.as_bytes(), Path::new("/x")).unwrap();
         assert_eq!(failures.len(), 2);
         let extraction = Extraction {
-            timed_out: false,
             failures,
+            ..Default::default()
         };
 
         let problems = |rootfs: &str| extraction.problems_with(Path::new(rootfs));

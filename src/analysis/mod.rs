@@ -96,6 +96,10 @@ pub fn extract_and_process(
 
     if rootfs_choices.is_empty() {
         eprintln!("fw2tar:   {extractor_name} {ended} in {elapsed:.1}s — no Linux filesystem found");
+        let failures = extraction.failures.iter().map(|failure| &failure.reason);
+        for reason in failures.chain(&extraction.complaint) {
+            eprintln!("fw2tar:   {extractor_name}: something went wrong: {reason}");
+        }
         log::error!("No Linux filesystems found extracting {in_file:?} with {extractor_name}");
         return Err(ExtractProcessError::FailToFind);
     }

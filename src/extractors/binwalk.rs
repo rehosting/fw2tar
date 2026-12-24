@@ -64,7 +64,7 @@ impl Extractor for BinwalkExtractor {
         // binwalk does not say when a tool it ran failed.
         Ok(Extraction {
             timed_out,
-            failures: Vec::new(),
+            ..Default::default()
         })
     }
 }
