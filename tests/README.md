@@ -13,6 +13,14 @@ run nightly (`nightly.yaml`).
 | `container/run.sh` | container interface: banner, installers, entry points, plus error paths (exit 1 for fatal arg errors, exit 2 for "No extractor succeeded.", no stray outputs on failure) | synthetic | per-PR |
 | `end_to_end.sh` | full pipeline on real vendor firmware, diffed against committed baselines in `results/`; every run also validates the manifest contract and baselines any advertised secondary filesystem | downloads | 2-firmware smoke per-PR, full sweep nightly |
 
+## Docker daemon on another filesystem
+
+The scripts mount host directories into containers. Where the Docker daemon sees
+those directories at a different path than you do, set `PENGUIN_HOST_MOUNT_FROM`
+(your prefix) and `PENGUIN_HOST_MOUNT_TO` (the daemon's); `lib/docker.sh` then
+rewrites the mounts. Every script first checks that its mounts arrive, and says so
+if they don't.
+
 ## end_to_end.sh usage
 
 ```sh
