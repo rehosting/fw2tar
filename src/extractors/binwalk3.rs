@@ -1,4 +1,4 @@
-use super::{ExtractError, Extraction, Extractor};
+use super::{unpacked_by_binwalk, ExtractError, Extraction, Extractor};
 use std::path::Path;
 use std::process::Command;
 
@@ -31,6 +31,9 @@ impl Extractor for Binwalk3Extractor {
         self.cmd_output_to_result(output, false, verbose)?;
 
         // binwalk does not say when a tool it ran failed.
-        Ok(Extraction::default())
+        Ok(Extraction {
+            unpacked: unpacked_by_binwalk(extract_dir),
+            ..Extraction::default()
+        })
     }
 }

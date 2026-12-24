@@ -106,7 +106,7 @@ fw2tar_run() {
             value="$arg"
         else
             case "$arg" in
-                --output|--scratch-dir|--scratch_dir|--extractors|--primary-limit|--primary_limit|--timeout)
+                --output|--scratch-dir|--scratch_dir|--layout|--extractors|--primary-limit|--primary_limit|--timeout)
                     option="$arg"
                     continue
                     ;;
@@ -115,7 +115,8 @@ fw2tar_run() {
                     value="${arg#*=}"
                     ;;
                 *)
-                    if [[ -f "$arg" ]]; then
+                    # A directory is the list that --filesystems wrote
+                    if [[ -f "$arg" || -f "$arg/filesystems.json" ]]; then
                         # realpath also resolves a symlink to the firmware itself
                         abspath=$(realpath "$arg")
                         maps+=("$(dirname "$abspath"):/host_fw")
@@ -133,6 +134,13 @@ fw2tar_run() {
                 abspath=$(realpath "$value")
                 maps+=("$abspath:/host_out")
                 value="/host_out/$(basename "$abspath")"
+                ;;
+            --layout)
+                if [[ -f "$value" ]]; then
+                    abspath=$(realpath "$value")
+                    maps+=("$(dirname "$abspath"):/host_layout")
+                    value="/host_layout/$(basename "$abspath")"
+                fi
                 ;;
             --scratch-dir|--scratch_dir)
                 mkdir -p "$value"

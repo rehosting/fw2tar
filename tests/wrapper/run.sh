@@ -55,6 +55,11 @@ check "output and firmware directories of the same name" "$WORK/a/x:/host_fw
 $WORK/b/x:/host_out" "--output
 /host_out/x
 /host_fw/fw.bin" --output b/x a/x/fw.bin
+mkdir -p a/x/fw.filesystems; echo '{}' > a/x/fw.filesystems/filesystems.json; echo '{}' > b/layout.json
+check "a list of filesystems and a layout" "$WORK/a/x:/host_fw
+$WORK/b:/host_layout" "--layout
+/host_layout/layout.json
+/host_fw/fw.filesystems" --layout b/layout.json a/x/fw.filesystems/
 cd a/x || exit 1
 check "option value that is also a file" "$WORK/a/x:/host_fw" "--force
 --timeout

@@ -29,9 +29,19 @@ pub struct SecondaryFilesystem {
     /// Archive filename relative to the primary (same directory), e.g.
     /// `firmware.1.rootfs.tar.gz`.
     pub archive: String,
-    // `mount` — the subpath within the primary where this filesystem is meant to
-    // mount — is intentionally not recorded yet: fw2tar does not currently infer
-    // it (see issue #70). Added later without a version bump, per the note above.
+    // Where it goes in the primary is not known here. `--filesystems` suggests it.
+}
+
+/// A filesystem that was merged into the archive at the place where the device
+/// mounts it. The device may write to it, which the archive alone does not show.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MountedFilesystem {
+    pub at: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub writable: bool,
+    /// Where it was in the image, as in the list of `--filesystems`.
+    pub path: String,
 }
 
 /// The versioned side-channel spec that fw2tar tacks onto its output: embedded
@@ -76,9 +86,10 @@ pub struct Manifest {
     /// existing single-filesystem output is byte-identical.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secondary_filesystems: Vec<SecondaryFilesystem>,
-    // Reserved for a future iteration (forward-compatible per the note above):
-    //   * `mounts` — where each secondary filesystem mounts in the primary.
-    //     Deferred until fw2tar can infer the mount point (issue #70).
+
+    /// Other filesystems of the image that a layout put into this archive.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounts: Vec<MountedFilesystem>,
 }
 
 impl Manifest {
@@ -91,6 +102,7 @@ impl Manifest {
             extractor_dirs: Vec::new(),
             incomplete: Vec::new(),
             secondary_filesystems: Vec::new(),
+            mounts: Vec::new(),
         }
     }
 }

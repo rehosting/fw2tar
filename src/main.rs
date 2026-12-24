@@ -17,6 +17,14 @@ fn main() {
 
     pretty_env_logger::init_custom_env("FW2TAR_LOG");
 
+    if args.firmware.is_dir() {
+        if let Err(e) = fw2tar::build_from_list(args) {
+            eprintln!("{e}");
+            exit(1);
+        }
+        return;
+    }
+
     match fw2tar::main(args) {
         Ok((res, output_path, timed_out)) => {
             match res {

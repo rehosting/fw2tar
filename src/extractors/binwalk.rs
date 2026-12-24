@@ -1,7 +1,7 @@
 use nix::sys::signal::{killpg, Signal};
 use nix::unistd::Pid;
 
-use super::{get_timeout, ExtractError, Extraction, Extractor};
+use super::{get_timeout, unpacked_by_binwalk, ExtractError, Extraction, Extractor};
 use std::io;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -52,6 +52,7 @@ impl Extractor for BinwalkExtractor {
         Ok(Extraction {
             timed_out,
             failures: Vec::new(),
+            unpacked: unpacked_by_binwalk(extract_dir),
         })
     }
 }

@@ -3,11 +3,15 @@ pub mod archive;
 pub mod args;
 mod error;
 pub mod extractors;
+pub mod filesystems;
 pub mod kernel;
 pub mod metadata;
 
-use analysis::{extract_and_process, extractor_log_path, ExtractProcessError, ExtractionResult};
+use analysis::{
+    extract_and_process, extractor_log_path, filesystems_dir, ExtractProcessError, ExtractionResult,
+};
 pub use error::Fw2tarError;
+use filesystems::layout::{self, Layout};
 use kernel::{RootfsModules, Search};
 use metadata::{Manifest, Metadata, SecondaryFilesystem};
 
@@ -81,6 +85,69 @@ fn rank(result: &ExtractionResult) -> impl Ord {
     )
 }
 
+/// Remove what an earlier run listed, but only if it really is such a list.
+fn clear_filesystems(dir: &Path, force: bool) -> Result<(), Fw2tarError> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    if !force || !dir.join(filesystems::INDEX).is_file() {
+        return Err(Fw2tarError::OutputExists(dir.into()));
+    }
+    fs::remove_dir_all(dir).map_err(|e| Fw2tarError::OutputRemove(dir.into(), e))
+}
+
+/// Build `output` as `layout` says, and say what that did.
+fn build_layout(dir: &Path, layout: &Layout, output: &Path) -> Result<Manifest, Fw2tarError> {
+    // Next to the output, so that a layout that fails does not cost an old result.
+    let mut part = output.as_os_str().to_owned();
+    part.push(".part");
+    let part = PathBuf::from(part);
+    let built = layout::build(dir, layout, env::args().collect(), &part);
+    let (plan, manifest) = built.inspect_err(|_| {
+        let _ = fs::remove_file(&part);
+    })?;
+    fs::rename(&part, output).map_err(|e| Fw2tarError::OutputWrite(output.into(), e))?;
+    for mount in &plan.mounts {
+        let (id, at, files) = (&mount.filesystem, &mount.resolved, mount.files);
+        eprintln!("fw2tar: put {id} at {at}, {files} files");
+        if mount.hides > 0 {
+            let examples = mount.hidden_examples.join(", ");
+            eprintln!(
+                "fw2tar:   that hides {} files, such as {examples}",
+                mount.hides
+            );
+        }
+    }
+    Ok(manifest)
+}
+
+/// `fw2tar --layout` on a directory that `--filesystems` wrote.
+pub fn build_from_list(args: args::Args) -> Result<(), Fw2tarError> {
+    let dir = &args.firmware;
+    let Some(path) = &args.layout else {
+        return Err(Fw2tarError::LayoutMissing(dir.clone()));
+    };
+    let layout = layout::read_layout(path)?;
+    if args.check {
+        let plan = layout::check(dir, &layout)?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&plan).unwrap_or_default()
+        );
+        return Ok(());
+    }
+    // `fw.filesystems` gives `fw.rootfs.tar.gz`, like the firmware itself.
+    let output = args.output.unwrap_or_else(|| default_output_base(dir));
+    let archive = rootfs_archive_path(&output);
+    if archive.exists() && !args.force {
+        return Err(Fw2tarError::OutputExists(archive));
+    }
+    let manifest = build_layout(dir, &layout, &archive)?;
+    write_manifest_sidecar(&manifest, &archive);
+    println!("Archive at {archive:?}");
+    Ok(())
+}
+
 /// Returns the extractor that was picked, the archive, and whether that extractor
 /// ran out of time, so that the archive cannot be trusted to be complete.
 pub fn main(args: args::Args) -> Result<(BestExtractor, PathBuf, bool), Fw2tarError> {
@@ -111,6 +178,23 @@ pub fn main(args: args::Args) -> Result<(BestExtractor, PathBuf, bool), Fw2tarEr
         fs::remove_file(&kernel_path).map_err(|e| Fw2tarError::OutputRemove(kernel_path.clone(), e))?;
     }
 
+    if args.check {
+        return Err(Fw2tarError::CheckNeedsList);
+    }
+    let layout = args
+        .layout
+        .as_deref()
+        .map(layout::read_layout)
+        .transpose()?;
+    let list_filesystems = args.filesystems || layout.is_some();
+    let list_path = filesystems_dir(&output, None);
+    if list_filesystems {
+        let names = extractors::all_extractor_names().map(Some);
+        for name in names.chain([None]) {
+            clear_filesystems(&filesystems_dir(&output, name), args.force)?;
+        }
+    }
+
     let metadata = Metadata {
         input_hash: analysis::sha1_file(&args.firmware).unwrap_or_default(),
         file: args.firmware.display().to_string(),
@@ -121,6 +205,7 @@ pub fn main(args: args::Args) -> Result<(BestExtractor, PathBuf, bool), Fw2tarEr
 
     let extractors: Vec<String> = args
         .extractors
+        .or_else(|| layout.as_ref().and_then(|layout| layout.extractor.clone()))
         .map(|extractors| extractors.split(",").map(String::from).collect())
         .unwrap_or_else(|| {
             extractors::all_extractor_names()
@@ -158,6 +243,7 @@ pub fn main(args: args::Args) -> Result<(BestExtractor, PathBuf, bool), Fw2tarEr
                     &results,
                     &metadata,
                     kernel_search.as_ref(),
+                    list_filesystems,
                 ) {
                     // Finding nothing is normal, and was already reported.
                     if !matches!(e, ExtractProcessError::FailToFind) {
@@ -245,6 +331,23 @@ pub fn main(args: args::Args) -> Result<(BestExtractor, PathBuf, bool), Fw2tarEr
     // above so it only lists filesystems that actually landed on disk.
     let mut primary_manifest = best_result.manifest.clone();
     primary_manifest.secondary_filesystems = secondary_filesystems;
+
+    for (dir, index) in results.iter().filter_map(|res| res.filesystems.as_ref()) {
+        if index.extractor != winning_extractor {
+            let _ = fs::remove_dir_all(dir);
+            continue;
+        }
+        fs::rename(dir, &list_path).map_err(|e| Fw2tarError::OutputWrite(list_path.clone(), e))?;
+        if layout.is_none() {
+            filesystems::print(index, &list_path);
+        }
+    }
+    if let Some(layout) = &layout {
+        primary_manifest = build_layout(&list_path, layout, &selected_output_path)?;
+        if !args.filesystems {
+            let _ = fs::remove_dir_all(&list_path);
+        }
+    }
     write_manifest_sidecar(&primary_manifest, &selected_output_path);
 
     // The primary was copied from the winning candidate, so its embedded trailer
@@ -373,6 +476,7 @@ mod tests {
             timed_out: false,
             manifest: Manifest::new(input, extractor, Vec::new()),
             modules: RootfsModules::default(),
+            filesystems: None,
         }
     }
 

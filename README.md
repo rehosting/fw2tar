@@ -50,6 +50,11 @@ extractor is written alongside the primary as `firmware.<N>.rootfs.tar.gz`
 manifest lists them under `secondary_filesystems` so a consumer can discover the
 full set without hardcoding filenames.
 
+The other parts of a device are often not root-like: an app partition, `/opt`, settings.
+With `--filesystems`, fw2tar lists every filesystem in the image, suggests where each one
+is mounted, and can build one root filesystem out of them. See
+[docs/filesystems.md](docs/filesystems.md).
+
 With `--kernel`, fw2tar also looks for the kernel and its device trees and writes them
 to `firmware.kernel.tar.gz`. [docs/kernel.md](docs/kernel.md) describes that archive.
 

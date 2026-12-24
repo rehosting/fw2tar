@@ -12,6 +12,7 @@ pub mod find_linux_filesystems;
 
 use crate::archive::{tar_fs, unlock_dirs};
 use crate::extractors::{ExtractError, Extractor};
+use crate::filesystems::{self, Index};
 use crate::kernel::{self, RootfsModules, Search};
 use crate::metadata::{Manifest, Metadata};
 use find_linux_filesystems::find_linux_filesystems;
@@ -34,6 +35,8 @@ pub struct ExtractionResult {
     pub manifest: Manifest,
     /// Read only when looking for the kernel.
     pub modules: RootfsModules,
+    /// Every filesystem of the image, if asked for. Only for index 0.
+    pub filesystems: Option<(PathBuf, Index)>,
 }
 
 #[derive(Error, Debug)]
@@ -64,6 +67,7 @@ pub fn extract_and_process(
     results: &Mutex<Vec<ExtractionResult>>,
     metadata: &Metadata,
     kernel_search: Option<&Mutex<Search>>,
+    list_filesystems: bool,
 ) -> Result<(), ExtractProcessError> {
     let extractor_name = extractor.name();
 
@@ -116,6 +120,24 @@ pub fn extract_and_process(
         n = rootfs_choices.len()
     );
 
+    let mut listed = None;
+    if list_filesystems {
+        let dir = filesystems_dir(out_file_base, Some(extractor_name));
+        let index = filesystems::collect(
+            extract_dir,
+            &extraction,
+            &rootfs_choices,
+            metadata,
+            extractor_name,
+            &dir_modes,
+            &dir,
+        );
+        match index {
+            Ok(index) => listed = Some((dir, index)),
+            Err(e) => eprintln!("fw2tar:   {extractor_name}: cannot list the filesystems: {e}"),
+        }
+    }
+
     for (i, fs) in rootfs_choices.iter().enumerate() {
         if i >= primary_limit {
             eprintln!(
@@ -157,6 +179,7 @@ pub fn extract_and_process(
                 Some(_) => RootfsModules::read(&fs.path),
                 None => RootfsModules::default(),
             },
+            filesystems: listed.take(),
         });
     }
 
@@ -172,6 +195,13 @@ pub fn extract_and_process(
 pub fn extractor_log_path(out_file_base: &Path, extractor_name: &str) -> PathBuf {
     let file_name = out_file_base.file_name().unwrap().to_string_lossy();
     out_file_base.with_file_name(format!("{file_name}.{extractor_name}.log"))
+}
+
+/// `<base>.filesystems`, or `<base>.<extractor>.filesystems` until one is chosen.
+pub fn filesystems_dir(out_file_base: &Path, extractor: Option<&str>) -> PathBuf {
+    let file_name = out_file_base.file_name().unwrap().to_string_lossy();
+    let extractor = extractor.map(|name| format!(".{name}")).unwrap_or_default();
+    out_file_base.with_file_name(format!("{file_name}{extractor}.filesystems"))
 }
 
 pub fn sha1_file(file: &Path) -> io::Result<String> {

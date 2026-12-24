@@ -1,13 +1,14 @@
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Permissions};
-use std::io::{self, Cursor, Write};
+use std::io::{self, Cursor, Read, Write};
 use std::iter;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
+use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use nix::unistd::geteuid;
@@ -16,12 +17,15 @@ use walkdir::{DirEntry, WalkDir};
 
 use crate::metadata::Manifest;
 
-const FIXED_TIMESTAMP: u64 = 1546318800; // Tue Jan 01 2019 05:00:00 GMT+0000
+pub const FIXED_TIMESTAMP: u64 = 1546318800; // Tue Jan 01 2019 05:00:00 GMT+0000
 
 /// Trailing magic that marks an fw2tar manifest. Always the last 16 bytes of
 /// the decompressed gzip stream, so a reader can locate the manifest from the
 /// end regardless of tar size. Must stay exactly 16 bytes.
 pub const MANIFEST_MAGIC: &[u8; 16] = b"made with fw2tar";
+
+/// Larger than the manifest of any real archive.
+const MAX_MANIFEST: usize = 16 << 20;
 
 /// Version of the trailer *framing* (distinct from the manifest schema version).
 const TRAILER_FRAME_VERSION: u16 = 1;
@@ -161,7 +165,26 @@ pub fn tar_fs(
     // anyone else every file belongs to the caller, which says nothing about
     // the firmware, so record root instead of leaking the caller's ids.
     let keep_owners = geteuid().is_root();
-    tar_fs_impl(rootfs_dir, tar_path, manifest, dir_modes, keep_owners)
+    let walk = WalkDir::new(rootfs_dir);
+    tar_fs_impl(rootfs_dir, tar_path, manifest, dir_modes, keep_owners, walk)
+}
+
+/// Like `tar_fs`, but the entries are in the same order in every run.
+pub fn tar_sorted(
+    dir: &Path,
+    tar_path: &Path,
+    manifest: Manifest,
+    dir_modes: &HashMap<PathBuf, u32>,
+) -> io::Result<(usize, Manifest)> {
+    let walk = WalkDir::new(dir).sort_by_file_name();
+    tar_fs_impl(
+        dir,
+        tar_path,
+        manifest,
+        dir_modes,
+        geteuid().is_root(),
+        walk,
+    )
 }
 
 fn tar_fs_impl(
@@ -170,6 +193,7 @@ fn tar_fs_impl(
     mut manifest: Manifest,
     dir_modes: &HashMap<PathBuf, u32>,
     keep_owners: bool,
+    walk: WalkDir,
 ) -> io::Result<(usize, Manifest)> {
     let mut tar_entry_count = 0;
     let prefix_to_skip = rootfs_dir.components().count();
@@ -218,10 +242,7 @@ fn tar_fs_impl(
 
     let mut tar = tar::Builder::new(encoder);
 
-    for entry in WalkDir::new(rootfs_dir)
-        .into_iter()
-        .filter_entry(should_add_to_tar)
-    {
+    for entry in walk.into_iter().filter_entry(should_add_to_tar) {
         let (entry, metadata) = match entry.and_then(|e| e.metadata().map(|m| (e, m))) {
             Ok(found) => found,
             Err(e) => {
@@ -372,11 +393,52 @@ pub fn parse_manifest_trailer(decompressed: &[u8]) -> Option<Manifest> {
     serde_json::from_slice(&rest[json_start..json_end]).ok()
 }
 
+/// Copy an entry of another archive to `path`, which has no leading slash.
+pub fn append_entry<W: Write, R: Read>(
+    tar: &mut tar::Builder<W>,
+    entry: tar::Entry<R>,
+    path: &[u8],
+    is_dir: bool,
+) -> io::Result<()> {
+    let mut name = b"./".to_vec();
+    name.extend_from_slice(path);
+    if is_dir && !path.is_empty() {
+        name.push(b'/');
+    }
+    let name = OsStr::from_bytes(&name);
+    let mut header = entry.header().clone();
+    match entry.link_name_bytes() {
+        Some(target) if header.entry_type().is_symlink() => {
+            tar.append_link(&mut header, name, OsStr::from_bytes(&target))
+        }
+        _ => tar.append_data(&mut header, name, entry),
+    }
+}
+
+/// The manifest at the end of an archive that fw2tar wrote.
+pub fn read_manifest(archive: &Path) -> io::Result<Manifest> {
+    // The last bytes are enough, and an archive can be larger than memory.
+    let mut stream = MultiGzDecoder::new(File::open(archive)?);
+    let (mut tail, mut buffer) = (Vec::new(), vec![0; MAX_MANIFEST]);
+    loop {
+        let read = stream.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        tail.extend_from_slice(&buffer[..read]);
+        if tail.len() > 2 * MAX_MANIFEST {
+            tail.drain(..tail.len() - MAX_MANIFEST);
+        }
+    }
+    parse_manifest_trailer(&tail)
+        .ok_or_else(|| io::Error::other(format!("{archive:?} has no fw2tar manifest")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         append_manifest_trailer, parse_manifest_trailer, tar_fs_impl, unlock_dirs,
-        write_manifest_trailer, Compression, DeviceKind, File, GzEncoder, RemovedDevice,
+        write_manifest_trailer, Compression, DeviceKind, File, GzEncoder, RemovedDevice, WalkDir,
     };
     use crate::metadata::{Manifest, Metadata, SecondaryFilesystem, MANIFEST_VERSION};
     use std::ffi::OsStr;
@@ -394,7 +456,15 @@ mod tests {
         let path = out.path().join("rootfs.tar.gz");
         let modes = unlock_dirs(root);
         let manifest = Manifest::new(sample_manifest().input, "unblob", vec![]);
-        let (_, manifest) = tar_fs_impl(root, &path, manifest, &modes, keep_owners).unwrap();
+        let (_, manifest) = tar_fs_impl(
+            root,
+            &path,
+            manifest,
+            &modes,
+            keep_owners,
+            WalkDir::new(root),
+        )
+        .unwrap();
         let gz = flate2::read::MultiGzDecoder::new(File::open(&path).unwrap());
         let entries = tar::Archive::new(gz)
             .entries()

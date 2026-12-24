@@ -9,7 +9,7 @@ run nightly (`nightly.yaml`).
 | `cargo test` | Rust unit logic (naming, manifest framing, candidate selection) | none | per-PR |
 | `wrapper/run.sh` | how the host wrapper maps paths into the container | stand-in for docker | per-PR |
 | `behavior/run.sh` | metadata fidelity (modes, suid/sgid/sticky, owners, symlinks, awkward names) per filesystem × extractor; see `BEHAVIOR.md` | synthetic | core types per-PR, full matrix nightly |
-| `contract/run.sh` | the **output-layout contract** consumers parse: exact files left in the output dir (winner, per-candidate archives, manifest sidecars, `--primary-limit` secondaries, nothing else), manifest sidecar ≡ embedded gzip trailer, default naming | synthetic | per-PR |
+| `contract/run.sh` | the **output-layout contract** consumers parse: exact files left in the output dir (winner, per-candidate archives, manifest sidecars, `--primary-limit` secondaries, `--filesystems` and `--layout`, nothing else), manifest sidecar ≡ embedded gzip trailer, default naming | synthetic | per-PR |
 | `container/run.sh` | container interface: banner, installers, entry points, plus error paths (exit 1 for fatal arg errors, exit 2 for "No extractor succeeded.", no stray outputs on failure) | synthetic | per-PR |
 | `end_to_end.sh` | full pipeline on real vendor firmware, diffed against committed baselines in `results/`; every run also validates the manifest contract and baselines any advertised secondary filesystem | downloads | 2-firmware smoke per-PR, full sweep nightly |
 

@@ -6,6 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use thiserror::Error;
+use walkdir::WalkDir;
+
+use crate::filesystems::Unpacked;
 
 mod binwalk;
 mod binwalk3;
@@ -58,6 +61,8 @@ pub struct Extraction {
     /// Stopped by `--timeout`, so anything may be missing.
     pub timed_out: bool,
     pub failures: Vec<Failure>,
+    /// Every piece that was unpacked, and what it was.
+    pub unpacked: Vec<Unpacked>,
 }
 
 /// A step that failed while unpacking into `output_dir`.
@@ -82,6 +87,39 @@ impl Extraction {
             .map(|failure| failure.reason.clone());
         timeout.into_iter().chain(failures).collect()
     }
+}
+
+/// binwalk names a directory after the format, such as `squashfs-root-1`, and
+/// says nothing else. v3 puts it in a directory named after its offset.
+fn unpacked_by_binwalk(extract_dir: &Path) -> Vec<Unpacked> {
+    let mut unpacked = Vec::new();
+    let dirs = WalkDir::new(extract_dir).into_iter();
+    for entry in dirs.filter_entry(|e| e.file_type().is_dir()).flatten() {
+        let name = entry.file_name().to_string_lossy();
+        let Some((format, number)) = name.split_once("-root") else {
+            continue;
+        };
+        let number = number.strip_prefix('-').unwrap_or(number);
+        let made_by_binwalk = entry
+            .path()
+            .strip_prefix(extract_dir)
+            .is_ok_and(|p| p.to_string_lossy().contains(".extracted/"));
+        if !made_by_binwalk || !number.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        // The first layer is directly in the firmware.
+        let offset = (entry.depth() == 3)
+            .then(|| entry.path().parent()?.file_name()?.to_str())
+            .flatten()
+            .and_then(|name| u64::from_str_radix(name, 16).ok());
+        unpacked.push(Unpacked {
+            dir: entry.path().into(),
+            format: format.into(),
+            offset,
+            size: None,
+        });
+    }
+    unpacked
 }
 
 pub trait Extractor: Sync {

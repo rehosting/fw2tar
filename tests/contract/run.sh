@@ -16,6 +16,9 @@
 #                           AND embedded gzip trailer) advertises them
 #   [C] default naming      no --output: single trailing extension stripped,
 #                           inner version dots preserved
+#   [D] --filesystems       the list and one archive per filesystem in
+#                           <base>.filesystems/, the rest as without it; --layout
+#                           builds from that directory, or from the firmware
 #
 # Fixtures are synthetic (behavior harness builders), so no network is needed.
 # Requires the TEST image (fixture builders included).
@@ -80,11 +83,11 @@ assert_listing() {  # <label> <dir> <expected...>
 }
 
 # Build the canonical synthetic rootfs + the fixtures once.
-echo "[0] build synthetic fixtures (squashfs, two_squashfs_in_tar)"
+echo "[0] build synthetic fixtures (squashfs, two_squashfs_in_tar, multi, ab)"
 if in_image '
         set -e
         fakeroot python3 /tests/behavior/build_rootfs.py /work/rfs /work/expected.json >/dev/null
-        /tests/behavior/make_images.sh /work/rfs /work/fixtures squashfs two_squashfs_in_tar >/dev/null
+        /tests/behavior/make_images.sh /work/rfs /work/fixtures squashfs two_squashfs_in_tar multi ab >/dev/null
     '; then
     ok "fixtures built"
 else
@@ -178,6 +181,56 @@ if [ -e "$WORK/c/fw-v1.2.rootfs.tar.gz" ]; then
     bad "C: greedy extension strip regressed (fw-v1.2.rootfs.tar.gz exists)"
 else
     ok "C: no greedily-stripped output name"
+fi
+
+# ---------------------------------------------------------------------------
+echo "[D] --filesystems and --layout: every filesystem, merged as told"
+# ---------------------------------------------------------------------------
+mkdir -p "$WORK/d"/{plain,out,ab,merged,again,refused}
+cp "$WORK/fixtures/rootfs.multi" "$WORK/d/fw.bin"
+if in_image '
+        set -e
+        cd /work/d
+        fakeroot_fw2tar --extractors unblob --output plain/fw fw.bin
+        fakeroot_fw2tar --extractors unblob --filesystems --output out/fw fw.bin
+        fakeroot_fw2tar --extractors unblob --filesystems --output ab/fw /work/fixtures/rootfs.ab
+    ' > "$WORK/d/run.log" 2>&1; then
+    ok "D: fw2tar exited 0"
+else
+    bad "D: fw2tar failed" "$(tail -5 "$WORK/d/run.log")"
+fi
+assert_listing "D without" "$WORK/d/plain" \
+    "fw.rootfs.tar.gz" "fw.rootfs.tar.gz.manifest.json" "fw.unblob.0.tar.gz"
+assert_listing "D" "$WORK/d/out" \
+    "fw.rootfs.tar.gz" "fw.rootfs.tar.gz.manifest.json" "fw.unblob.0.tar.gz" \
+    "fw.filesystems" "fw.filesystems/filesystems.json" \
+    "fw.filesystems/fs1.tar.gz" "fw.filesystems/fs2.tar.gz" "fw.filesystems/fs3.tar.gz"
+if python3 "$SCRIPT_DIR/check_layout.py" list "$WORK/d"; then
+    ok "D: the list, its suggestions and the A/B pair are right, and the root is unchanged"
+else
+    bad "D: the list is wrong"
+fi
+if in_image '
+        set -e
+        cd /work/d
+        fw2tar --layout layout.json --check out/fw.filesystems > plan.json
+        fakeroot_fw2tar --layout layout.json --output merged/fw out/fw.filesystems
+        # From the firmware itself, which is extracted again.
+        fakeroot_fw2tar --layout layout.json --output again/fw fw.bin
+        ! fw2tar --layout other.json --output refused/fw out/fw.filesystems 2> refused.log
+    ' > "$WORK/d/layout.log" 2>&1; then
+    ok "D: both ways to use a layout work, and one for other firmware is refused"
+else
+    bad "D: --layout failed" "$(tail -5 "$WORK/d/layout.log")"
+fi
+assert_listing "D merged" "$WORK/d/merged" "fw.rootfs.tar.gz" "fw.rootfs.tar.gz.manifest.json"
+assert_listing "D again" "$WORK/d/again" \
+    "fw.rootfs.tar.gz" "fw.rootfs.tar.gz.manifest.json" "fw.unblob.0.tar.gz"
+assert_listing "D refused" "$WORK/d/refused"
+if python3 "$SCRIPT_DIR/check_layout.py" merged "$WORK/d" && [ ! -e "$WORK/outside" ]; then
+    ok "D: owners, modes and links are kept, and nothing is outside the root"
+else
+    bad "D: the merged archive is wrong"
 fi
 
 # ---------------------------------------------------------------------------

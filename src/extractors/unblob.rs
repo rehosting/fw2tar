@@ -1,4 +1,5 @@
 use super::{ExtractError, Extraction, Extractor, Failure};
+use crate::filesystems::Unpacked;
 use serde::Deserialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -36,17 +37,18 @@ impl Extractor for UnblobExtractor {
 
         // unblob exits with 0 when a command it ran failed; only the report
         // says so.
-        let failures = fs::read(&report_file)
+        let (failures, unpacked) = fs::read(&report_file)
             .map_err(|e| e.to_string())
             .and_then(|json| parse_report(&json, extract_dir).map_err(|e| e.to_string()))
             .unwrap_or_else(|e| {
                 eprintln!("fw2tar:   unblob: cannot read its report, so failed commands go unnoticed ({e})");
-                Vec::new()
+                Default::default()
             });
 
         Ok(Extraction {
             timed_out: false,
             failures,
+            unpacked,
         })
     }
 }
@@ -111,12 +113,16 @@ impl<'de> Deserialize<'de> for Lossy {
     }
 }
 
-/// Every extraction that unblob reports as failed. Paths below `extract_dir`
+/// Every extraction that unblob reports as failed, and everything it unpacked. Paths below `extract_dir`
 /// are returned relative to the way the caller spells it.
-fn parse_report(json: &[u8], extract_dir: &Path) -> serde_json::Result<Vec<Failure>> {
+fn parse_report(
+    json: &[u8],
+    extract_dir: &Path,
+) -> serde_json::Result<(Vec<Failure>, Vec<Unpacked>)> {
     let results: Vec<TaskResult> = serde_json::from_slice(json)?;
     let resolved_dir = extract_dir.canonicalize();
     let mut failures = Vec::new();
+    let mut unpacked = Vec::new();
 
     for TaskResult { task, reports } in results {
         let carve_dir = reports.iter().find_map(|report| report.carve_dir.as_ref());
@@ -151,6 +157,19 @@ fn parse_report(json: &[u8], extract_dir: &Path) -> serde_json::Result<Vec<Failu
                 output_dir = extract_dir.join(output_dir.file_name().unwrap_or_default());
             }
 
+            // Only the first file is the firmware; the others are pieces of it.
+            let in_firmware = !task.path.0.starts_with(&*extract_dir.to_string_lossy())
+                && !resolved_dir
+                    .as_ref()
+                    .is_ok_and(|dir| Path::new(&task.path.0).starts_with(dir));
+            let (start, end) = (report.start_offset, report.end_offset);
+            unpacked.push(Unpacked {
+                dir: output_dir.clone(),
+                format: report.handler_name.clone().unwrap_or_default(),
+                offset: start.filter(|_| in_firmware),
+                size: end.zip(start).map(|(end, start)| end.saturating_sub(start)),
+            });
+
             for error in &report.extraction_reports {
                 if error.severity.is_none() || error.kind == "MaliciousSymlinkRemoved" {
                     continue;
@@ -174,7 +193,7 @@ fn parse_report(json: &[u8], extract_dir: &Path) -> serde_json::Result<Vec<Failu
         }
     }
 
-    Ok(failures)
+    Ok((failures, unpacked))
 }
 
 #[cfg(test)]
@@ -201,10 +220,24 @@ mod tests {
 
     #[test]
     fn only_failures_that_affect_the_rootfs_count() {
-        let failures = parse_report(REPORT.as_bytes(), Path::new("/x")).unwrap();
+        let (failures, unpacked) = parse_report(REPORT.as_bytes(), Path::new("/x")).unwrap();
         assert_eq!(failures.len(), 2);
+        let first = &unpacked[0];
+        assert_eq!(
+            (first.format.as_str(), first.offset, first.size),
+            ("jffs2_new", Some(0), Some(64))
+        );
+        assert_eq!(
+            first.dir,
+            Path::new("/x/fw.bin_extract/0-64.jffs2_new_extract")
+        );
+        assert_eq!(
+            (unpacked[1].format.as_str(), unpacked[1].offset),
+            ("zip", None)
+        );
         let extraction = Extraction {
             timed_out: false,
+            unpacked,
             failures,
         };
 
@@ -222,7 +255,7 @@ mod tests {
             {"__typename__": "ChunkReport", "handler_name": "extfs",
              "start_offset": 0, "end_offset": 9, "extraction_reports": [
                 {"__typename__": "ExtractorTimedOut", "severity": "ERROR"}]}]}]"#;
-        let failures = parse_report(json.as_bytes(), Path::new("/x")).unwrap();
+        let (failures, _) = parse_report(json.as_bytes(), Path::new("/x")).unwrap();
         assert_eq!(
             failures,
             [Failure {
