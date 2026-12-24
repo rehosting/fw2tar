@@ -180,7 +180,7 @@ fi
 
 mkdir -p "$WORK/a_directory"
 out="$(run_fw2tar /work/a_directory)"; rc=$?
-if [ "$rc" -eq 1 ] && [[ "$out" == *"is not a file"* ]]; then
+if [ "$rc" -eq 1 ] && [[ "$out" == *"is a directory"* ]]; then
     ok "directory as firmware: exit 1 with clear message"
 else
     bad "directory as firmware: rc=$rc" "$out"
