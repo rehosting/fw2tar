@@ -71,9 +71,16 @@
             inherit (unblob.legacyPackages.${system}) jefferson;
           };
 
-          # Python interpreter for `python3 -m binwalk` (v2). binwalk v2 is the
+          # Python interpreter for binwalk v2. binwalk v2 is the
           # binwalk2 module and is pinned to <=3.11 (it imports `imp`).
           pythonEnv = binwalkPython.withPackages (ps: [ binwalk2 ]);
+
+          # What fw2tar runs for binwalk v2. In an image that has another python3
+          # in /bin, such as penguin's, `python3 -m binwalk` is the wrong Python.
+          # -I keeps it to its own modules.
+          binwalk2Launcher = pkgs.writeShellScriptBin "binwalk2" ''
+            exec ${pythonEnv}/bin/python3 -I -m binwalk "$@"
+          '';
 
           # fwstitch (the LLM-driven multi-fs stitcher) runs on its own env: it
           # needs openai/pydantic/pyyaml (utils/stitch/requirements.txt), which
@@ -211,6 +218,7 @@
               unblobPkg
               binwalkV3
               pythonEnv
+              binwalk2Launcher
               pkgs.fakeroot
               pkgs.bashInteractive
               pkgs.coreutils
@@ -316,6 +324,7 @@
               unblobPkg
               binwalkV3
               pythonEnv
+              binwalk2Launcher
               pkgs.fakeroot
             ] ++ extractionTools;
           };

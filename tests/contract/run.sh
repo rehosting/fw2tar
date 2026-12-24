@@ -16,6 +16,8 @@
 #                           AND embedded gzip trailer) advertises them
 #   [C] default naming      no --output: single trailing extension stripped,
 #                           inner version dots preserved
+#   [D] extractor start     each extractor works by itself, also with another
+#                           python3 first in PATH
 #
 # Fixtures are synthetic (behavior harness builders), so no network is needed.
 # Requires the TEST image (fixture builders included).
@@ -179,6 +181,25 @@ if [ -e "$WORK/c/fw-v1.2.rootfs.tar.gz" ]; then
 else
     ok "C: no greedily-stripped output name"
 fi
+
+# ---------------------------------------------------------------------------
+echo "[D] every extractor starts, also if another python3 is first in PATH"
+# ---------------------------------------------------------------------------
+# Images that take the extraction bundle, such as penguin's, have their own python3.
+mkdir -p "$WORK/d/bin"
+printf '#!/bin/sh\necho "No module named binwalk" >&2\nexit 1\n' > "$WORK/d/bin/python3"
+chmod +x "$WORK/d/bin/python3"
+cp "$WORK/fixtures/rootfs.squashfs" "$WORK/d/fw.squashfs"
+for extractor in binwalk binwalkv3 unblob; do
+    if in_image "
+            PATH=/work/d/bin:\$PATH fakeroot_fw2tar --extractors $extractor \
+                --output /work/d/$extractor /work/d/fw.squashfs
+        " > "$WORK/d/run.log" 2>&1; then
+        ok "D: $extractor extracts a squashfs"
+    else
+        bad "D: $extractor failed" "$(tail -5 "$WORK/d/run.log")"
+    fi
+done
 
 # ---------------------------------------------------------------------------
 echo

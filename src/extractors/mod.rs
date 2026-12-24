@@ -45,11 +45,22 @@ pub enum ExtractError {
     #[error("An I/O error occurred while attempting to extract ({0})")]
     Io(#[from] io::Error),
 
+    #[error("The extractor could not be started ({0})")]
+    Start(io::Error),
+
     #[error("Extraction process was killed with signal {0:?}")]
     Killed(Option<i32>),
 
-    #[error("Extraction process exited with code {0}")]
-    Failed(i32),
+    #[error("Extraction process exited with code {code}{}", reason(.stderr))]
+    Failed { code: i32, stderr: String },
+}
+
+/// The last line of what a program printed, which for Python is the exception.
+fn reason(stderr: &str) -> String {
+    match stderr.lines().rev().find(|line| !line.trim().is_empty()) {
+        Some(line) => format!(": {}", line.trim().chars().take(200).collect::<String>()),
+        None => String::new(),
+    }
 }
 
 /// What an extractor said about a run that left something to look at.
@@ -100,6 +111,7 @@ pub trait Extractor: Sync {
             Ok(())
         } else {
             if let Some(code) = output.status.code() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
                 log::error!("{} exited with error code {}. Run with --loud to see more output", self.name(), code);
 
                 if verbose {
@@ -109,14 +121,12 @@ pub trait Extractor: Sync {
                         }
                     }
 
-                    if !output.stderr.is_empty() {
-                        if let Ok(stderr_str) = String::from_utf8(output.stderr) {
-                            log::error!("{} stderr: {}", self.name(), stderr_str.trim());
-                        }
+                    if !stderr.is_empty() {
+                        log::error!("{} stderr: {}", self.name(), stderr.trim());
                     }
                 }
 
-                Err(ExtractError::Failed(code))
+                Err(ExtractError::Failed { code, stderr: stderr.into_owned() })
             } else if timed_out {
                 Ok(())
             } else {

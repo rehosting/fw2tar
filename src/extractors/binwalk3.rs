@@ -26,7 +26,8 @@ impl Extractor for Binwalk3Extractor {
             .arg(in_file)
             .arg("-C")
             .arg(extract_dir)
-            .output()?;
+            .output()
+            .map_err(ExtractError::Start)?;
 
         self.cmd_output_to_result(output, false, verbose)?;
 

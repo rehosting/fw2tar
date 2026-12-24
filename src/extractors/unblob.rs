@@ -30,7 +30,8 @@ impl Extractor for UnblobExtractor {
             .arg(&report_file)
             // unblob renamed --entropy-depth to --randomness-depth in 26.x
             .args(&["--randomness-depth", "1"])
-            .output()?;
+            .output()
+            .map_err(ExtractError::Start)?;
 
         self.cmd_output_to_result(output, false, verbose)?;
 

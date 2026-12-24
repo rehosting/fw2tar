@@ -1,7 +1,7 @@
 # binwalk v2 (rehosting fork) packaged as an importable Python *library*.
 #
-# fw2tar invokes the legacy binwalk through `python3 -m binwalk` (see
-# src/extractors/binwalk.rs), while the modern binwalk v3 (Rust, from nixpkgs)
+# fw2tar invokes the legacy binwalk through the `binwalk2` launcher (see flake.nix
+# and src/extractors/binwalk.rs), while the modern binwalk v3 (Rust, from nixpkgs)
 # owns the `binwalk` binary and is invoked directly. To let both coexist in one
 # image we keep only the importable module here and drop the v2 `binwalk`
 # console script, so it cannot collide with the v3 binary.
