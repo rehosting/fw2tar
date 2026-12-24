@@ -93,22 +93,32 @@ jobs:
           restore-keys: |
             firmware-downloads-
 
+      # The runners share one Docker daemon, so other jobs see (and could replace)
+      # our images and containers: name them after this job, remove them at the end.
+      - name: Name this job's images and containers
+        run: |
+          name="fw2tar-ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB"
+          {
+            echo "FW2TAR_TEST_NAME=$name"
+            echo "PROD_IMAGE=rehosting/fw2tar:$name"
+            echo "TEST_IMAGE=rehosting/fw2tar-test:$name"
+          } >> "$GITHUB_ENV"
+
       - name: Build + load production image
         run: |
           nix build -L .#dockerImage
-          docker load < result
+          ./tests/lib/load_image.py result "$PROD_IMAGE"
 
       - name: Build + load test image (fixture builders)
         run: |
           nix build -L .#testImage
-          docker load < result
+          ./tests/lib/load_image.py result "$TEST_IMAGE"
 
       # Full per-filesystem x per-extractor matrix against the test image
       # (romfs/iso/fat/zip exercised too; yaffs stays a documented skip).
       - name: Behavior characterization (full matrix)
         env:
           NO_BUILD: "1"
-          TEST_IMAGE: rehosting/fw2tar-test:latest
         run: ./tests/behavior/run.sh
 
       # Container interface parity against the *production* image: default
@@ -116,13 +126,13 @@ jobs:
       - name: Container interface (production image)
         env:
           NO_BUILD: "1"
-          FW2TAR_IMAGE: rehosting/fw2tar:latest
+          FW2TAR_IMAGE: ${{ env.PROD_IMAGE }}
         run: ./tests/container/run.sh
 
       - name: Run end-to-end firmware tests
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          FW2TAR_IMAGE: rehosting/fw2tar:latest
+          FW2TAR_IMAGE: ${{ env.PROD_IMAGE }}
           CLEANUP_DOWNLOADS: true
         run: ./tests/end_to_end.sh
 
@@ -146,3 +156,9 @@ jobs:
         with:
           name: rax54s_binwalk_log.zip
           path: tests/tmp_downloads/RAX54Sv2-V1.1.4.28.zip_out/RAX54Sv2-V1.1.4.28.binwalk.log
+
+      - name: Remove this job's containers and images
+        if: always()
+        run: |
+          docker ps -aq --filter "name=^/?$FW2TAR_TEST_NAME-" | xargs -r docker rm -f
+          docker rmi "$PROD_IMAGE" "$TEST_IMAGE" || true

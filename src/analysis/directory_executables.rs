@@ -23,12 +23,7 @@ pub fn get_dir_executable_info(dir: &Path) -> ExecutableInfo {
             return true;
         }
 
-        entry
-            .path()
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(|name| !is_extraction_artifact(name))
-            .unwrap_or(true)
+        !is_extraction_artifact(dir, entry.path(), entry.file_type().is_dir())
     };
 
     for entry in WalkDir::new(dir)
@@ -57,5 +52,22 @@ pub fn get_dir_executable_info(dir: &Path) -> ExecutableInfo {
         total_size,
         total_files,
         total_executables,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn counts_the_files_the_archive_will_have() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("a.gz_extract")).unwrap();
+        for file in ["a.gz", "a.gz_extract/inner", "cab_extract"] {
+            fs::write(root.path().join(file), b"x").unwrap();
+        }
+
+        assert_eq!(get_dir_executable_info(root.path()).total_files, 2);
     }
 }

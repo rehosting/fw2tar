@@ -18,11 +18,11 @@
     },
     "filter": {
       "locked": {
-        "lastModified": 1757882181,
-        "narHash": "sha256-+cCxYIh2UNalTz364p+QYmWHs0P+6wDhiWR4jDIKQIU=",
+        "lastModified": 1791915028,
+        "narHash": "sha256-/vtxTQyuha8ssLhL5a1zsHoZM8R5gwWXZNun5CG+DrQ=",
         "owner": "numtide",
         "repo": "nix-filter",
-        "rev": "59c44d1909c72441144b93cf0f054be7fe764de5",
+        "rev": "f54d82f341662c8b5c3ae92e614fe0a8c256b995",
         "type": "github"
       },
       "original": {
@@ -72,11 +72,11 @@
     },
     "shell-hooks": {
       "locked": {
-        "lastModified": 1777468175,
-        "narHash": "sha256-I4ZT5YFNdVSbVXdnWGXwmIAalh5rpqZKiZvW249koCE=",
+        "lastModified": 1796749606,
+        "narHash": "sha256-hSUz9968yjpb5+tQ/ye12LfXmjNiH/cajgFDC/bxg1s=",
         "owner": "vlaci",
         "repo": "nix-shell-hooks",
-        "rev": "54cd9a05ad92382d1c5ddf2f1229d79d8765c0bc",
+        "rev": "fbdcaedca7237cbc52691cb65b46ba2b02a90666",
         "type": "github"
       },
       "original": {
@@ -95,11 +95,11 @@
         "shell-hooks": "shell-hooks"
       },
       "locked": {
-        "lastModified": 1782620433,
-        "narHash": "sha256-okHkkQRIeqcv6zfIb+eaYMi3/tstK1iui3JLRe3BbAo=",
+        "lastModified": 1798075749,
+        "narHash": "sha256-Ms91LZytIi5YOxOnYFcpMCVqq3t8ftclS2mIjbn2tn4=",
         "owner": "rehosting",
         "repo": "unblob",
-        "rev": "f52d9c0ce4a19608c2f41146b66a5f748a5f0bd1",
+        "rev": "b32dd80b6b684d714d7a91c4e035f4ad7918fac8",
         "type": "github"
       },
       "original": {

@@ -27,6 +27,8 @@ TESTS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_DIR="$(cd "$TESTS_DIR/.." && pwd)"
 IMAGE="${FW2TAR_IMAGE:-rehosting/fw2tar:latest}"
 WORK="${CONTAINER_WORK:-$SCRIPT_DIR/.work}"
+# shellcheck source=../lib/docker.sh
+. "$TESTS_DIR/lib/docker.sh"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; END='\033[0m'
 pass=0; fail=0
@@ -46,6 +48,7 @@ echo "== testing image: $IMAGE =="
 cleanup() { [ -n "${KEEP_WORK:-}" ] || rm -rf "$WORK"; }
 trap cleanup EXIT
 rm -rf "$WORK"; mkdir -p "$WORK"
+check_mounts "$IMAGE" "$TESTS_DIR" "$WORK"
 UID_GID="$(id -u):$(id -g)"
 
 # ---------------------------------------------------------------------------
@@ -141,7 +144,7 @@ echo "[4] running the fw2tar script extracts a real image to a rootfs tarball"
 docker run --rm -u "$UID_GID" -v "$WORK:/work" -v "$TESTS_DIR:/tests:ro" \
     --entrypoint bash "$IMAGE" -c '
         set -e
-        python3 /tests/behavior/build_rootfs.py /work/rfs /work/expected.json >/dev/null
+        fakeroot python3 /tests/behavior/build_rootfs.py /work/rfs /work/expected.json >/dev/null
         mksquashfs /work/rfs /work/fw.squashfs -all-root -noappend >/dev/null
         fakeroot_fw2tar /work/fw.squashfs >/dev/null 2>&1 || true
     ' >/dev/null 2>&1

@@ -34,6 +34,8 @@ TESTS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_DIR="$(cd "$TESTS_DIR/.." && pwd)"
 IMAGE="${FW2TAR_IMAGE:-rehosting/fw2tar-test:latest}"
 WORK="${CONTRACT_WORK:-$SCRIPT_DIR/.work}"
+# shellcheck source=../lib/docker.sh
+. "$TESTS_DIR/lib/docker.sh"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; END='\033[0m'
 pass=0; fail=0
@@ -53,6 +55,7 @@ echo "== testing image: $IMAGE =="
 cleanup() { [ -n "${KEEP_WORK:-}" ] || rm -rf "$WORK"; }
 trap cleanup EXIT
 rm -rf "$WORK"; mkdir -p "$WORK"
+check_mounts "$IMAGE" "$TESTS_DIR" "$WORK"
 UID_GID="$(id -u):$(id -g)"
 
 in_image() {  # run a bash snippet inside the test image with /work + /tests mounted
@@ -80,7 +83,7 @@ assert_listing() {  # <label> <dir> <expected...>
 echo "[0] build synthetic fixtures (squashfs, two_squashfs_in_tar)"
 if in_image '
         set -e
-        python3 /tests/behavior/build_rootfs.py /work/rfs /work/expected.json >/dev/null
+        fakeroot python3 /tests/behavior/build_rootfs.py /work/rfs /work/expected.json >/dev/null
         /tests/behavior/make_images.sh /work/rfs /work/fixtures squashfs two_squashfs_in_tar >/dev/null
     '; then
     ok "fixtures built"
