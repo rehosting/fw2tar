@@ -10,6 +10,12 @@ const MAX_EXPLORE_DEPTH: usize = 15;
 pub const KEY_DIRS: &[&str] = &["bin", "etc", "lib", "usr", "var"];
 pub const CRITICAL_FILES: &[&str] = &["bin/sh", "etc/passwd"];
 
+/// The paths that make a directory look like a root filesystem and that `root` has.
+pub fn key_paths(root: &Path) -> impl Iterator<Item = &'static str> + '_ {
+    let all = KEY_DIRS.iter().chain(CRITICAL_FILES);
+    all.filter(|path| root.join(path).exists()).copied()
+}
+
 const MIN_REQUIRED: usize = (KEY_DIRS.len() + CRITICAL_FILES.len()) / 2;
 
 #[derive(Debug, Clone)]

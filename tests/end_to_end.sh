@@ -216,6 +216,8 @@ test_default_naming() {
 }
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=lib/docker.sh
+. "$SCRIPT_DIR/lib/docker.sh"
 
 if [[ "$UPDATE_MODE" == "true" ]]; then
     echo -e "${YELLOW}Running in UPDATE MODE - will update baseline JSON files${END}"
@@ -238,6 +240,7 @@ fi
 # Set default fw2tar image if not provided
 FW2TAR_IMAGE="${FW2TAR_IMAGE:-rehosting/fw2tar}"
 echo "Using fw2tar Docker image: $FW2TAR_IMAGE"
+check_mounts "$FW2TAR_IMAGE" "$TMP_DIR"
 
 download_file() {
     local url="$1"

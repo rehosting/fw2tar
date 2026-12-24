@@ -98,51 +98,63 @@ fw2tar_run() {
         fi
     fi
 
-    # Check for firmware file and map it
-    for i in "${!cmd[@]}"; do
-	if [[ -f "${cmd[$i]}" ]] && [[ "${cmd[$((i - 1))]}" != "--output" ]] && [[ "${cmd[$((i - 1))]}" != "--scratch-dir" ]]; then
-	    local arg="${cmd[$i]}"
-	    local abspath=$(realpath "$arg")
-	    local host_path=$(dirname "$abspath")
-	    local guest_path="/host_$(basename "$host_path")"
-	    maps+=("$host_path:$guest_path")
-	    cmd[$i]="/host_$(basename "$host_path")/$(basename "$arg")"
-	fi
-    done
-
-    # Check for "--output" flag, create and map the directory as necessary
-    for ((i=0; i<${#cmd[@]}; i++)); do
-        if [[ "${cmd[$i]}" == "--output" && $((i+1)) -lt ${#cmd[@]} ]]; then
-            output_dir="${cmd[$i+1]}"
-            if [[ ! -d "$output_dir" ]]; then
-                mkdir -p "$output_dir"
-            fi
-
-            # Add mapping for the output directory
-            local abspath=$(realpath "$output_dir")
-            local guest_path="/host_$(basename "$abspath")"
-            maps+=("$abspath:$guest_path")
-            cmd[$i+1]="/host_$(basename "$abspath")/$(basename "$output_dir")"
-
+    # Map the paths among the arguments into the container. The mount points are
+    # fixed: named after host directories, two of them could be the same.
+    local args=() option="" value="" abspath=""
+    for arg in "${cmd[@]}"; do
+        if [[ -n "$option" ]]; then
+            value="$arg"
+        else
+            case "$arg" in
+                --output|--scratch-dir|--scratch_dir|--layout|--extractors|--primary-limit|--primary_limit|--timeout)
+                    option="$arg"
+                    continue
+                    ;;
+                --*=*)
+                    option="${arg%%=*}"
+                    value="${arg#*=}"
+                    ;;
+                *)
+                    # A directory is the list that --filesystems wrote
+                    if [[ -f "$arg" || -f "$arg/filesystems.json" ]]; then
+                        # realpath also resolves a symlink to the firmware itself
+                        abspath=$(realpath "$arg")
+                        maps+=("$(dirname "$abspath"):/host_fw")
+                        arg="/host_fw/$(basename "$abspath")"
+                    fi
+                    args+=("$arg")
+                    continue
+                    ;;
+            esac
         fi
+
+        case "$option" in
+            --output)
+                mkdir -p "$value"
+                abspath=$(realpath "$value")
+                maps+=("$abspath:/host_out")
+                value="/host_out/$(basename "$abspath")"
+                ;;
+            --layout)
+                if [[ -f "$value" ]]; then
+                    abspath=$(realpath "$value")
+                    maps+=("$(dirname "$abspath"):/host_layout")
+                    value="/host_layout/$(basename "$abspath")"
+                fi
+                ;;
+            --scratch-dir|--scratch_dir)
+                mkdir -p "$value"
+                maps+=("$(realpath "$value"):/scratch")
+                value="/scratch"
+                ;;
+        esac
+        args+=("$option" "$value")
+        option=""
     done
-
-    # Check for "--scratch-dir" flag, create and map the directory as necessary
-    for ((i=0; i<${#cmd[@]}; i++)); do
-        if [[ "${cmd[$i]}" == "--scratch-dir" && $((i+1)) -lt ${#cmd[@]} ]]; then
-            scratch_dir="${cmd[$i+1]}"
-            if [[ ! -d "$scratch_dir" ]]; then
-                mkdir -p "$scratch_dir"
-            fi
-
-            # Add mapping for the scratch directory
-            local abspath=$(realpath "$scratch_dir")
-            local guest_path="/scratch"
-            maps+=("$abspath:$guest_path")
-            cmd[$i+1]="/scratch"
-
-        fi
-    done
+    if [[ -n "$option" ]]; then
+        args+=("$option")  # its value is missing; let fw2tar complain
+    fi
+    cmd=("${args[@]}")
 
     # Sort mappings by path length
     IFS=$'\n' maps=($(sort -r <<<"${maps[*]}"))

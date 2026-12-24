@@ -1,56 +1,80 @@
-use std::fs::{self, File};
-use std::io::{self, Cursor, Write};
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File, Permissions};
+use std::io::{self, Cursor, Read, Write};
 use std::iter;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
+use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use nix::unistd::{Gid, Group, Uid, User};
+use nix::unistd::geteuid;
 use serde::{Deserialize, Serialize};
 use walkdir::{DirEntry, WalkDir};
 
-use crate::metadata::{Manifest, Metadata};
+use crate::metadata::Manifest;
 
-const FIXED_TIMESTAMP: u64 = 1546318800; // Tue Jan 01 2019 05:00:00 GMT+0000
+pub const FIXED_TIMESTAMP: u64 = 1546318800; // Tue Jan 01 2019 05:00:00 GMT+0000
 
 /// Trailing magic that marks an fw2tar manifest. Always the last 16 bytes of
 /// the decompressed gzip stream, so a reader can locate the manifest from the
 /// end regardless of tar size. Must stay exactly 16 bytes.
 pub const MANIFEST_MAGIC: &[u8; 16] = b"made with fw2tar";
 
+/// Larger than the manifest of any real archive.
+const MAX_MANIFEST: usize = 16 << 20;
+
 /// Version of the trailer *framing* (distinct from the manifest schema version).
 const TRAILER_FRAME_VERSION: u16 = 1;
 
-// Names that an extractor gives to the recursive-unpack / carve directories it
-// creates *in place* next to the data it came from. These are scaffolding, not
-// firmware: they must be excluded both from the output archive (`tar_fs`) and
-// from rootfs detection (`directory_executables`). This is the single source of
-// truth for both — keeping them in one list is what stops the two from drifting
-// (a drift is exactly what let binwalk v3's `.extracted` dirs leak originally).
-//
-//   suffix `_extract`                  unblob      (`<name>_extract`)
-//   suffix `.extracted`                binwalk v3  (`<name>.extracted`; nested
-//                                                    `decompressed.bin`/`0` live
-//                                                    under it, pruned with it)
-//   suffix `.uncompressed`/`.unknown`  unblob carve chunks
-//   prefix `squashfs-root`             binwalk     (`squashfs-root`, `squashfs-root-0`)
-//   prefix `cpio-root`                 binwalk     (`cpio-root`)
-//   prefix `0.tar`                     binwalk     (`0.tar`, `0.tar.gz`)
-static ARTIFACT_PREFIXES: &[&str] = &["0.tar", "squashfs-root", "cpio-root"];
-static ARTIFACT_SUFFIXES: &[&str] = &["_extract", ".extracted", ".uncompressed", ".unknown"];
+/// True when `path`, an entry below `rootfs_dir`, was put there by an extractor
+/// and is not part of the firmware. Both the output archive (`tar_fs`) and rootfs
+/// detection (`directory_executables`) must use this, so the two cannot drift.
+///
+/// The name alone is not enough, since firmware has files called `cab_extract`
+/// or `modules.unknown` too. Extractors leave exactly two kinds of entries:
+///
+/// * The directory a file was unpacked into, next to that file: `x_extract`
+///   (unblob), `x.extracted` (binwalk v3) or `_x.extracted` (binwalk v2).
+/// * When binwalk v2 unpacks an archive straight into its own `_x.extracted`
+///   directory and that becomes the rootfs: the carved `0.tar*` and the
+///   `squashfs-root*` and `cpio-root*` directories at its top.
+pub fn is_extraction_artifact(rootfs_dir: &Path, path: &Path, is_dir: bool) -> bool {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return false;
+    };
+    let name = name.as_bytes();
+    let has_sibling = |sibling: &[u8]| {
+        !sibling.is_empty()
+            && parent
+                .join(OsStr::from_bytes(sibling))
+                .symlink_metadata()
+                .is_ok()
+    };
 
-/// True when a path component looks like an extractor artifact (an intermediate
-/// carve/unpack directory) that should be excluded from the output archive and
-/// ignored during rootfs detection.
-pub fn is_extraction_artifact(name: &str) -> bool {
-    ARTIFACT_PREFIXES
-        .iter()
-        .any(|prefix| name.starts_with(prefix))
-        || ARTIFACT_SUFFIXES
-            .iter()
-            .any(|suffix| name.ends_with(suffix))
+    if is_dir {
+        if let Some(source) = name.strip_suffix(b"_extract") {
+            if has_sibling(source) {
+                return true;
+            }
+        }
+        if let Some(source) = name.strip_suffix(b".extracted") {
+            if has_sibling(source) || source.strip_prefix(b"_").is_some_and(has_sibling) {
+                return true;
+            }
+        }
+    }
+
+    let in_binwalk_dir = parent == rootfs_dir
+        && rootfs_dir.file_name().is_some_and(|dir| {
+            dir.as_bytes().starts_with(b"_") && dir.as_bytes().ends_with(b".extracted")
+        });
+    in_binwalk_dir
+        && (name.starts_with(b"0.tar")
+            || is_dir && (name.starts_with(b"squashfs-root") || name.starts_with(b"cpio-root")))
 }
 
 /// Character or block special file. Serialized as "char"/"block".
@@ -88,15 +112,101 @@ pub struct RemovedDevice {
     pub mode: u32,
 }
 
+/// Lets the current user list and enter every directory below `dir`, and returns
+/// the mode each changed one had. fakeroot pretends to be root, but the kernel
+/// still refuses to open what the real user may not.
+pub fn unlock_dirs(dir: &Path) -> HashMap<PathBuf, u32> {
+    let mut modes = HashMap::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(metadata) = dir.symlink_metadata() else {
+            continue;
+        };
+        let mode = metadata.permissions().mode();
+        let denied = |e: &io::Error| e.kind() == io::ErrorKind::PermissionDenied;
+        if mode & 0o500 != 0o500 || fs::read_dir(&dir).is_err_and(|e| denied(&e)) {
+            if fs::set_permissions(&dir, Permissions::from_mode(mode | 0o700)).is_ok() {
+                modes.insert(dir.clone(), mode);
+            }
+        }
+        let entries = fs::read_dir(&dir).into_iter().flatten().flatten();
+        pending.extend(
+            entries
+                .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
+                .map(|entry| entry.path()),
+        );
+    }
+    modes
+}
+
+/// Read a file even if its mode denies that to its owner. The mode is put back.
+fn read_file(path: &Path, metadata: &fs::Metadata) -> io::Result<Vec<u8>> {
+    match fs::read(path) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            let mode = metadata.permissions().mode();
+            fs::set_permissions(path, Permissions::from_mode(mode | 0o400))?;
+            let data = fs::read(path);
+            fs::set_permissions(path, metadata.permissions())?;
+            data
+        }
+        result => result,
+    }
+}
+
+/// Archive `rootfs_dir` and embed `manifest`, completed with what was left out.
+/// `dir_modes` has the real mode of directories that `unlock_dirs` changed.
 pub fn tar_fs(
     rootfs_dir: &Path,
     tar_path: &Path,
-    fw2tar_metadata: &Metadata,
-    extractor_name: &str,
+    manifest: Manifest,
+    dir_modes: &HashMap<PathBuf, u32>,
+) -> io::Result<(usize, Manifest)> {
+    // Only root, real or fakeroot, can give extracted files their owner. For
+    // anyone else every file belongs to the caller, which says nothing about
+    // the firmware, so record root instead of leaking the caller's ids.
+    let keep_owners = geteuid().is_root();
+    let walk = WalkDir::new(rootfs_dir);
+    tar_fs_impl(rootfs_dir, tar_path, manifest, dir_modes, keep_owners, walk)
+}
+
+/// Like `tar_fs`, but the entries are in the same order in every run.
+pub fn tar_sorted(
+    dir: &Path,
+    tar_path: &Path,
+    manifest: Manifest,
+    dir_modes: &HashMap<PathBuf, u32>,
+) -> io::Result<(usize, Manifest)> {
+    let walk = WalkDir::new(dir).sort_by_file_name();
+    tar_fs_impl(
+        dir,
+        tar_path,
+        manifest,
+        dir_modes,
+        geteuid().is_root(),
+        walk,
+    )
+}
+
+fn tar_fs_impl(
+    rootfs_dir: &Path,
+    tar_path: &Path,
+    mut manifest: Manifest,
+    dir_modes: &HashMap<PathBuf, u32>,
+    keep_owners: bool,
+    walk: WalkDir,
 ) -> io::Result<(usize, Manifest)> {
     let mut tar_entry_count = 0;
     let prefix_to_skip = rootfs_dir.components().count();
     let removed_devices: Mutex<Vec<RemovedDevice>> = Mutex::new(Vec::new());
+    let extractor_dirs: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    let path_in_rootfs = |path: &Path| -> String {
+        iter::once(Component::RootDir)
+            .chain(path.components().skip(prefix_to_skip))
+            .collect::<PathBuf>()
+            .to_string_lossy()
+            .into_owned()
+    };
 
     let should_add_to_tar = |entry: &DirEntry| {
         if entry.path() == rootfs_dir {
@@ -105,12 +215,9 @@ pub fn tar_fs(
 
         if let Ok(meta) = entry.metadata() {
             if let Some(kind) = device_kind(meta.file_type()) {
-                let path: PathBuf = iter::once(Component::RootDir)
-                    .chain(entry.path().components().skip(prefix_to_skip))
-                    .collect();
                 let rdev = meta.rdev();
                 removed_devices.lock().unwrap().push(RemovedDevice {
-                    path: path.to_string_lossy().into_owned(),
+                    path: path_in_rootfs(entry.path()),
                     kind,
                     major: libc::major(rdev) as u64,
                     minor: libc::minor(rdev) as u64,
@@ -120,12 +227,14 @@ pub fn tar_fs(
             }
         }
 
-        entry
-            .path()
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(|name| !is_extraction_artifact(name))
-            .unwrap_or(true)
+        if is_extraction_artifact(rootfs_dir, entry.path(), entry.file_type().is_dir()) {
+            let path = path_in_rootfs(entry.path());
+            log::info!("leaving out {path}, made by the extractor");
+            extractor_dirs.lock().unwrap().push(path);
+            return false;
+        }
+
+        true
     };
 
     let file = File::create(tar_path)?;
@@ -133,35 +242,56 @@ pub fn tar_fs(
 
     let mut tar = tar::Builder::new(encoder);
 
-    for entry in WalkDir::new(rootfs_dir)
-        .into_iter()
-        .filter_entry(should_add_to_tar)
-    {
-        let Ok(entry) = entry else { continue };
-        let Ok(metadata) = entry.metadata() else {
-            continue;
+    for entry in walk.into_iter().filter_entry(should_add_to_tar) {
+        let (entry, metadata) = match entry.and_then(|e| e.metadata().map(|m| (e, m))) {
+            Ok(found) => found,
+            Err(e) => {
+                eprintln!("fw2tar:   files are missing: {e}");
+                manifest.incomplete.push(e.to_string());
+                continue;
+            }
         };
 
         let rel_path: PathBuf = entry.path().components().skip(prefix_to_skip).collect();
-        let entry_path = format!("./{}", rel_path.display());
-
-        let entry_path = if !entry_path.ends_with('/') && metadata.is_dir() {
-            format!("{entry_path}/")
-        } else {
-            entry_path
-        };
+        // Built from bytes: file names need not be UTF-8.
+        let mut entry_path = OsString::from("./");
+        entry_path.push(&rel_path);
+        if metadata.is_dir() && !rel_path.as_os_str().is_empty() {
+            entry_path.push("/");
+        }
 
         let data = if metadata.is_file() {
-            fs::read(entry.path())?
+            read_file(entry.path(), &metadata)?
         } else {
             Vec::new()
         };
 
         let mut header = tar::Header::new_gnu();
         header.set_metadata_in_mode(&metadata, tar::HeaderMode::Deterministic);
-        header.set_mode(metadata.permissions().mode());
+        header.set_mode(match dir_modes.get(entry.path()) {
+            Some(mode) => *mode,
+            None => metadata.permissions().mode(),
+        });
 
-        if entry_path == "./" {
+        // Deterministic mode zeroes the owner.
+        let (uid, gid) = if keep_owners {
+            (metadata.uid(), metadata.gid())
+        } else {
+            (0, 0)
+        };
+        header.set_uid(uid.into());
+        header.set_gid(gid.into());
+
+        // tar prefers names over ids when it unpacks as root. Any other name
+        // would come from this machine's user database, not the firmware's.
+        if uid == 0 {
+            header.set_username("root")?;
+        }
+        if gid == 0 {
+            header.set_groupname("root")?;
+        }
+
+        if rel_path.as_os_str().is_empty() {
             header.set_mode(0o755);
         }
 
@@ -169,14 +299,6 @@ pub fn tar_fs(
 
         if metadata.is_file() {
             header.set_size(data.len() as u64); // buffering to prevent ToKToU
-        }
-
-        if let Ok(Some(user)) = User::from_uid(Uid::from_raw(metadata.uid())) {
-            header.set_username(&user.name).unwrap();
-        }
-
-        if let Ok(Some(user)) = Group::from_gid(Gid::from_raw(metadata.gid())) {
-            header.set_groupname(&user.name).unwrap();
         }
 
         header.set_cksum();
@@ -198,11 +320,8 @@ pub fn tar_fs(
 
     let mut encoder = tar.into_inner()?;
 
-    let manifest = Manifest::new(
-        fw2tar_metadata.clone(),
-        extractor_name,
-        removed_devices.into_inner().unwrap(),
-    );
+    manifest.devices = removed_devices.into_inner().unwrap();
+    manifest.extractor_dirs = extractor_dirs.into_inner().unwrap();
 
     write_manifest_trailer(&mut encoder, &manifest)?;
 
@@ -274,14 +393,107 @@ pub fn parse_manifest_trailer(decompressed: &[u8]) -> Option<Manifest> {
     serde_json::from_slice(&rest[json_start..json_end]).ok()
 }
 
+/// Copy an entry of another archive to `path`, which has no leading slash.
+pub fn append_entry<W: Write, R: Read>(
+    tar: &mut tar::Builder<W>,
+    entry: tar::Entry<R>,
+    path: &[u8],
+    is_dir: bool,
+) -> io::Result<()> {
+    let mut name = b"./".to_vec();
+    name.extend_from_slice(path);
+    if is_dir && !path.is_empty() {
+        name.push(b'/');
+    }
+    let name = OsStr::from_bytes(&name);
+    let mut header = entry.header().clone();
+    match entry.link_name_bytes() {
+        Some(target) if header.entry_type().is_symlink() => {
+            tar.append_link(&mut header, name, OsStr::from_bytes(&target))
+        }
+        _ => tar.append_data(&mut header, name, entry),
+    }
+}
+
+/// The manifest at the end of an archive that fw2tar wrote.
+pub fn read_manifest(archive: &Path) -> io::Result<Manifest> {
+    // The last bytes are enough, and an archive can be larger than memory.
+    let mut stream = MultiGzDecoder::new(File::open(archive)?);
+    let (mut tail, mut buffer) = (Vec::new(), vec![0; MAX_MANIFEST]);
+    loop {
+        let read = stream.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        tail.extend_from_slice(&buffer[..read]);
+        if tail.len() > 2 * MAX_MANIFEST {
+            tail.drain(..tail.len() - MAX_MANIFEST);
+        }
+    }
+    parse_manifest_trailer(&tail)
+        .ok_or_else(|| io::Error::other(format!("{archive:?} has no fw2tar manifest")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        append_manifest_trailer, is_extraction_artifact, parse_manifest_trailer,
-        write_manifest_trailer, Compression, DeviceKind, File, GzEncoder, RemovedDevice,
+        append_manifest_trailer, parse_manifest_trailer, tar_fs_impl, unlock_dirs,
+        write_manifest_trailer, Compression, DeviceKind, File, GzEncoder, RemovedDevice, WalkDir,
     };
     use crate::metadata::{Manifest, Metadata, SecondaryFilesystem, MANIFEST_VERSION};
+    use std::ffi::OsStr;
+    use std::fs;
     use std::io::{Read, Write};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+    use std::path::Path;
+
+    type Entries = Vec<(Vec<u8>, tar::Header)>;
+
+    /// Archive `root` and return the manifest with every entry's path and header.
+    fn archive(root: &Path, keep_owners: bool) -> (Manifest, Entries) {
+        let out = tempfile::tempdir().unwrap();
+        let path = out.path().join("rootfs.tar.gz");
+        let modes = unlock_dirs(root);
+        let manifest = Manifest::new(sample_manifest().input, "unblob", vec![]);
+        let (_, manifest) = tar_fs_impl(
+            root,
+            &path,
+            manifest,
+            &modes,
+            keep_owners,
+            WalkDir::new(root),
+        )
+        .unwrap();
+        let gz = flate2::read::MultiGzDecoder::new(File::open(&path).unwrap());
+        let entries = tar::Archive::new(gz)
+            .entries()
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (entry.path_bytes().into_owned(), entry.header().clone())
+            })
+            .collect();
+        (manifest, entries)
+    }
+
+    #[test]
+    fn owners_are_kept_only_when_they_are_the_firmwares() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("file"), b"x").unwrap();
+        let metadata = fs::metadata(root.path().join("file")).unwrap();
+        let owners = |keep| -> Vec<(u64, u64)> {
+            let (_, entries) = archive(root.path(), keep);
+            entries
+                .iter()
+                .map(|(_, h)| (h.uid().unwrap(), h.gid().unwrap()))
+                .collect()
+        };
+
+        let real = (metadata.uid().into(), metadata.gid().into());
+        assert_eq!(owners(true), [real, real]);
+        assert_eq!(owners(false), [(0, 0), (0, 0)]);
+    }
 
     fn sample_manifest() -> Manifest {
         Manifest::new(
@@ -383,33 +595,151 @@ mod tests {
         assert_eq!(j["mode"], 0o600);
     }
 
-    #[test]
-    fn flags_bad_prefixes() {
-        assert!(is_extraction_artifact("0.tar"));
-        assert!(is_extraction_artifact("0.tar.gz"));
-        assert!(is_extraction_artifact("squashfs-root"));
-        assert!(is_extraction_artifact("squashfs-root-0"));
-        // cpio-root must be stripped from output too, not just ignored during
-        // detection (the two used to live in separate, drift-prone lists).
-        assert!(is_extraction_artifact("cpio-root"));
-    }
-
-    #[test]
-    fn flags_bad_suffixes() {
-        assert!(is_extraction_artifact("firmware.bin_extract"));
-        assert!(is_extraction_artifact("data.uncompressed"));
-        assert!(is_extraction_artifact("blob.unknown"));
-        // binwalk v3 names its in-place recursion dirs `<name>.extracted`.
-        assert!(is_extraction_artifact("payload.tar.gz.extracted"));
-    }
-
-    #[test]
-    fn keeps_real_rootfs_entries() {
-        for name in ["bin", "etc", "usr", "sh", "passwd", "busybox", "libc.so.0"] {
-            assert!(
-                !is_extraction_artifact(name),
-                "{name} should not be treated as an artifact"
-            );
+    /// Create `dirs` and `files` below `root`.
+    fn populate(root: &Path, dirs: &[&str], files: &[&str]) {
+        for dir in dirs {
+            fs::create_dir_all(root.join(dir)).unwrap();
         }
+        for file in files {
+            fs::write(root.join(file), b"x").unwrap();
+        }
+    }
+
+    fn names(entries: &Entries) -> Vec<String> {
+        let mut names: Vec<_> = entries
+            .iter()
+            .map(|(path, _)| String::from_utf8(path.clone()).unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn names_that_are_not_utf8_stay_distinct() {
+        let root = tempfile::tempdir().unwrap();
+        let names: [&[u8]; 2] = [b"caf\xe8", b"caf\xe9"];
+        for name in names {
+            fs::create_dir(root.path().join(OsStr::from_bytes(name))).unwrap();
+        }
+        symlink(OsStr::from_bytes(b"caf\xe9"), root.path().join("link")).unwrap();
+
+        let (_, mut entries) = archive(root.path(), false);
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let paths: Vec<&[u8]> = entries.iter().map(|(path, _)| path.as_slice()).collect();
+        let expected: [&[u8]; 4] = [b"./", b"./caf\xe8/", b"./caf\xe9/", b"./link"];
+        assert_eq!(paths, expected);
+        assert_eq!(*entries[3].1.link_name_bytes().unwrap(), *b"caf\xe9");
+    }
+
+    #[test]
+    fn entries_nobody_may_read_are_archived_with_their_mode() {
+        let root = tempfile::tempdir().unwrap();
+        populate(
+            root.path(),
+            &["locked/inner"],
+            &["shadow", "locked/inner/f"],
+        );
+        for name in ["shadow", "locked/inner/f", "locked/inner", "locked"] {
+            let locked = fs::Permissions::from_mode(0o000);
+            fs::set_permissions(root.path().join(name), locked).unwrap();
+        }
+
+        let (manifest, entries) = archive(root.path(), false);
+        assert_eq!(
+            names(&entries),
+            [
+                "./",
+                "./locked/",
+                "./locked/inner/",
+                "./locked/inner/f",
+                "./shadow"
+            ]
+        );
+        for (path, header) in &entries[1..] {
+            assert_eq!(header.mode().unwrap() & 0o7777, 0, "{path:?}");
+        }
+        assert!(manifest.incomplete.is_empty());
+        let shadow = fs::metadata(root.path().join("shadow")).unwrap();
+        assert_eq!(shadow.mode() & 0o7777, 0);
+    }
+
+    #[test]
+    fn directories_unpacked_next_to_their_source_are_left_out() {
+        let root = tempfile::tempdir().unwrap();
+        let made = ["a.gz_extract", "b.gz.extracted", "_c.gz.extracted"];
+        populate(root.path(), &made, &["a.gz", "b.gz", "c.gz"]);
+        populate(root.path(), &[], &["a.gz_extract/inner"]);
+
+        let (manifest, entries) = archive(root.path(), false);
+        assert_eq!(names(&entries), ["./", "./a.gz", "./b.gz", "./c.gz"]);
+
+        let mut listed = manifest.extractor_dirs;
+        listed.sort();
+        assert_eq!(
+            listed,
+            ["/_c.gz.extracted", "/a.gz_extract", "/b.gz.extracted"]
+        );
+    }
+
+    #[test]
+    fn firmware_with_extractor_like_names_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        populate(
+            root.path(),
+            &["cpio-root-tools", "squashfs-root", "backup_extract"],
+            &[
+                "cab",
+                "cab_extract",
+                "modules.unknown",
+                "x.uncompressed",
+                "y.extracted",
+                "0.tar.gz",
+                "squashfs-root/file",
+                "backup_extract/file",
+            ],
+        );
+
+        let (manifest, entries) = archive(root.path(), false);
+        assert_eq!(
+            names(&entries),
+            [
+                "./",
+                "./0.tar.gz",
+                "./backup_extract/",
+                "./backup_extract/file",
+                "./cab",
+                "./cab_extract",
+                "./cpio-root-tools/",
+                "./modules.unknown",
+                "./squashfs-root/",
+                "./squashfs-root/file",
+                "./x.uncompressed",
+                "./y.extracted",
+            ]
+        );
+        assert!(manifest.extractor_dirs.is_empty());
+    }
+
+    #[test]
+    fn carved_files_in_binwalks_own_directory_are_left_out() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().join("_fw.bin.extracted");
+        populate(
+            &root,
+            &["squashfs-root", "cpio-root", "etc/squashfs-root"],
+            &["0.tar", "etc/0.tar", "squashfs-root.conf"],
+        );
+
+        let (_, entries) = archive(&root, false);
+        assert_eq!(
+            names(&entries),
+            [
+                "./",
+                "./etc/",
+                "./etc/0.tar",
+                "./etc/squashfs-root/",
+                "./squashfs-root.conf"
+            ]
+        );
     }
 }

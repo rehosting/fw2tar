@@ -65,8 +65,11 @@
             src = binwalk-v2;
           };
 
-          # binwalk v3 (Rust) owns the `binwalk` binary.
-          binwalkV3 = pkgs.binwalk;
+          # binwalk v3 (Rust) owns the `binwalk` binary. It puts its own tools
+          # first on PATH; give it the jefferson that unblob patches.
+          binwalkV3 = pkgs.binwalk.override {
+            inherit (unblob.legacyPackages.${system}) jefferson;
+          };
 
           # Python interpreter for `python3 -m binwalk` (v2). binwalk v2 is the
           # binwalk2 module and is pinned to <=3.11 (it imports `imp`).
@@ -134,6 +137,16 @@
               };
             };
 
+            # The kernel search runs these. They come with the extraction tools.
+            nativeCheckInputs = with pkgs; [
+              bzip2
+              gzip
+              lz4
+              lzop
+              xz
+              zstd
+            ];
+
             # fw2tar's own logic is exercised by `cargo test`; the benches need
             # criterion and are not part of the package check.
             doCheck = true;
@@ -163,7 +176,8 @@
               bzip2
               xz
               zstd
-              lz4
+              # The image takes the first output, which is without the program.
+              (lib.getBin lz4)
               lzop
               lziprecover
               gnutar

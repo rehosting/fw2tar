@@ -158,6 +158,45 @@ build_two_squashfs_in_tar() {  # TWO inner squashfs rootfs, wrapped in an outer 
     echo "built $OUT/rootfs.two_sqfs_in_tar"
 }
 
+pad() {  # <file>: fill up to the next 64 KiB, like a flash partition
+    truncate -s %65536 "$1"
+}
+
+build_multi() {  # root, /opt and writable /data in one flash image, as on many devices
+    local stage="$TMP/multi"
+    rm -rf "$stage"; mkdir -p "$stage/opt/lib" "$stage/data"
+    cp -a "$ROOT" "$stage/root"
+    rm -rf "$stage/root/opt"
+    mkdir -p "$stage/root/etc/init.d" "$stage/root/opt" "$stage/root/mnt/data"
+    # What the root says about the others. /data is a link, and /out one that tries
+    # to leave the root.
+    ln -s ../../../../../mnt/data "$stage/root/data"
+    ln -s ../../../../../work/outside "$stage/root/out"
+    printf '%s\n' '#!/bin/sh' 'mount -t jffs2 /dev/mtdblock4 /mnt/data' \
+        '/opt/service --lib /opt/lib/one.so /opt/lib/two.so' > "$stage/root/etc/init.d/rcS"
+    echo service > "$stage/opt/service"
+    echo one > "$stage/opt/lib/one.so"; echo two > "$stage/opt/lib/two.so"
+    echo setting > "$stage/data/settings"
+    ln -s /etc/passwd "$stage/data/evil"
+    mksquashfs "$stage/root" "$TMP/multi.root" -noappend -no-progress >/dev/null
+    fakeroot sh -c 'chown 12:34 "$1/service" && chmod 4750 "$1/service" &&
+        mksquashfs "$1" "$2" -noappend -no-progress' sh "$stage/opt" "$TMP/multi.opt" >/dev/null
+    mkfs.jffs2 -l -e 65536 -r "$stage/data" -o "$TMP/multi.data"
+    pad "$TMP/multi.root"; pad "$TMP/multi.opt"; pad "$TMP/multi.data"
+    cat "$TMP/multi.root" "$TMP/multi.opt" "$TMP/multi.data" > "$OUT/rootfs.multi"
+    echo "built $OUT/rootfs.multi"
+}
+
+build_ab() {  # two versions of the same root, for updates
+    rm -rf "$TMP/ab"; cp -a "$ROOT" "$TMP/ab"
+    mksquashfs "$TMP/ab" "$TMP/ab.a" -noappend -no-progress >/dev/null
+    echo 2 > "$TMP/ab/etc/version"
+    mksquashfs "$TMP/ab" "$TMP/ab.b" -noappend -no-progress >/dev/null
+    pad "$TMP/ab.a"; pad "$TMP/ab.b"
+    cat "$TMP/ab.a" "$TMP/ab.b" > "$OUT/rootfs.ab"
+    echo "built $OUT/rootfs.ab"
+}
+
 build_ext4_in_tar() {  # inner ext4, wrapped in an outer tar
     rm -f "$OUT/rootfs.ext4_in_tar"
     local stage="$TMP/ext4_in_tar"
@@ -173,6 +212,8 @@ for t in "${TYPES[@]}"; do
         squashfs_in_ext4) build_squashfs_in_ext4 ;;
         two_squashfs_in_tar) build_two_squashfs_in_tar ;;
         ext4_in_tar)      build_ext4_in_tar ;;
+        multi)    build_multi ;;
+        ab)       build_ab ;;
         squashfs) build_squashfs ;;
         cramfs)   build_cramfs ;;
         jffs2)    build_jffs2 ;;

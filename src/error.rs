@@ -17,6 +17,18 @@ pub enum Fw2tarError {
     #[error("Output file ({0:?}) already exists. Use --force to overwrite.")]
     OutputExists(PathBuf),
 
+    #[error("Failed to remove old output file ({0:?}): {1}")]
+    OutputRemove(PathBuf, io::Error),
+
+    #[error("Cannot use the layout: {0}")]
+    Layout(#[from] crate::filesystems::layout::LayoutError),
+
+    #[error("{0:?} is a directory. To build from its filesystems, also give --layout")]
+    LayoutMissing(PathBuf),
+
+    #[error("--check needs the directory that --filesystems wrote, not a firmware image")]
+    CheckNeedsList,
+
     #[error("Failed to write output archive ({0:?}): {1}")]
     OutputWrite(PathBuf, io::Error),
 }
