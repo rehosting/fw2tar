@@ -68,11 +68,11 @@ declare -A EXPECT=(
     [ext3/unblob]=diff:1    [ext3/binwalk]=none      [ext3/binwalkv3]=none
     [ext4/unblob]=diff:1    [ext4/binwalk]=none      [ext4/binwalkv3]=none
     [romfs/unblob]=none     [romfs/binwalk]=none     [romfs/binwalkv3]=diff:27
-    [iso9660/unblob]=diff:10 [iso9660/binwalk]=diff:10 [iso9660/binwalkv3]=none
+    [iso9660/unblob]=diff:9 [iso9660/binwalk]=diff:10 [iso9660/binwalkv3]=none
     [fat/unblob]=none       [fat/binwalk]=none       [fat/binwalkv3]=none
     [cpio/unblob]=diff:4    [cpio/binwalk]=ok        [cpio/binwalkv3]=diff:10
     [tar/unblob]=ok         [tar/binwalk]=ok         [tar/binwalkv3]=ok
-    [zip/unblob]=diff:10     [zip/binwalk]=diff:8     [zip/binwalkv3]=diff:10
+    [zip/unblob]=diff:9     [zip/binwalk]=diff:8     [zip/binwalkv3]=diff:10
     # nested fixtures (baselined 2026-06-28): the inner rootfs must be selected
     # through the outer container with full fidelity for unblob.
     [squashfs_in_ext4/unblob]=ok  [squashfs_in_ext4/binwalk]=none [squashfs_in_ext4/binwalkv3]=ok

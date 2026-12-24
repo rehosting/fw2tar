@@ -87,11 +87,11 @@ ext3             diff:1       none         none
 ext4             diff:1       none         none
 romfs            none         none         diff:27
 yaffs            skip         skip         skip
-iso9660          diff:10      diff:10      none
+iso9660          diff:9       diff:10      none
 fat              none         none         none
 cpio             diff:4       ok           diff:10
 tar              ok           ok           ok
-zip              diff:10      diff:8       diff:10
+zip              diff:9       diff:8       diff:10
 squashfs_in_ext4 ok           none         ok
 ext4_in_tar      diff:1       none         none
 ```
@@ -177,7 +177,7 @@ across all types.
 - **iso9660 now extracts as a rootfs (diff).** Unlike fat/ntfs, the iso9660 path
   restores Rock Ridge base modes + exec bits, so the tree *is* recognized as a rootfs
   (like zip); only the special bits (`busybox 4755→755`, sgid/sticky) and some symlinks
-  (`usr/bin/sh` comes out as a file; absolute targets rewritten) are lost. Encoded as
+  (`usr/bin/sh` comes out as a file; binwalk also rewrites absolute targets) are lost. Encoded as
   `diff` for unblob/binwalk; binwalkv3 still produces no rootfs.
 
 - **romfs (`RomfsExtractor`) loses execute bits.** Symlinks survive with correct targets,
