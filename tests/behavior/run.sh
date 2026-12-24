@@ -24,6 +24,8 @@ TESTS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_DIR="$(cd "$TESTS_DIR/.." && pwd)"
 TEST_IMAGE="${TEST_IMAGE:-rehosting/fw2tar-test:latest}"
 WORK="${BEHAVIOR_WORK:-$SCRIPT_DIR/.work}"
+# shellcheck source=../lib/docker.sh
+. "$TESTS_DIR/lib/docker.sh"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; END='\033[0m'
 
@@ -39,6 +41,7 @@ fi
 cleanup() { [ -n "${KEEP_WORK:-}" ] || rm -rf "$WORK"; }
 trap cleanup EXIT
 rm -rf "$WORK"; mkdir -p "$WORK"
+check_mounts "$TEST_IMAGE" "$TESTS_DIR" "$WORK"
 
 # Run the driver inside the test image as the host user so output is host-owned.
 docker run --rm \

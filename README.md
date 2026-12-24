@@ -50,6 +50,13 @@ extractor is written alongside the primary as `firmware.<N>.rootfs.tar.gz`
 manifest lists them under `secondary_filesystems` so a consumer can discover the
 full set without hardcoding filenames.
 
+The exit status is 0 when an archive was made, 1 for a usage or setup error, 2 when no
+extractor found a root filesystem, and 3 when the only extraction that did was cut
+short by `--timeout`. The archive is still written in the last case, but files are
+missing from it. If the extractor reported that unpacking the filesystem failed part
+way, fw2tar prints a warning and exits with 0, since running it again would not help.
+In both cases the reasons are listed under `incomplete` in the manifest.
+
 There are two types of arguments, wrapper arguments (which handle anything outside of the fw2tar docker container, such as rebuilding the container or specifying a docker image tag) and fw2tar flags (which get passed to the actual application). These can be found with `--wrapper-help` and `--help` respectively.
 
 ### Installing Pre-built

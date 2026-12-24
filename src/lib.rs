@@ -5,7 +5,7 @@ mod error;
 pub mod extractors;
 pub mod metadata;
 
-use analysis::{extract_and_process, extractor_log_path, ExtractionResult};
+use analysis::{extract_and_process, extractor_log_path, ExtractProcessError, ExtractionResult};
 pub use error::Fw2tarError;
 use metadata::{Manifest, Metadata, SecondaryFilesystem};
 
@@ -62,7 +62,20 @@ fn secondary_descriptor(output_base: &Path, index: usize) -> SecondaryFilesystem
     SecondaryFilesystem { index, archive }
 }
 
-pub fn main(args: args::Args) -> Result<(BestExtractor, PathBuf), Fw2tarError> {
+/// Sort key for the candidates, best first: one that ran to the end beats one that
+/// was stopped, then the most entries win, then one without reported failures.
+fn rank(result: &ExtractionResult) -> impl Ord {
+    (
+        result.timed_out,
+        Reverse(result.file_node_count),
+        !result.manifest.incomplete.is_empty(),
+        result.extractor != "unblob",
+    )
+}
+
+/// Returns the extractor that was picked, the archive, and whether that extractor
+/// ran out of time, so that the archive cannot be trusted to be complete.
+pub fn main(args: args::Args) -> Result<(BestExtractor, PathBuf, bool), Fw2tarError> {
     if !args.firmware.is_file() {
         if args.firmware.exists() {
             return Err(Fw2tarError::FirmwareNotAFile(args.firmware));
@@ -123,7 +136,10 @@ pub fn main(args: args::Args) -> Result<(BestExtractor, PathBuf), Fw2tarError> {
                     &results,
                     &metadata,
                 ) {
-                    log::info!("{} error: {e}", extractor.name());
+                    // Finding nothing is normal, and was already reported.
+                    if !matches!(e, ExtractProcessError::FailToFind) {
+                        eprintln!("fw2tar:   {} failed: {e}", extractor.name());
+                    }
                 }
             });
         }
@@ -135,7 +151,7 @@ pub fn main(args: args::Args) -> Result<(BestExtractor, PathBuf), Fw2tarError> {
     let mut best_results: Vec<_> = results.iter().filter(|&res| res.index == 0).collect();
 
     if best_results.is_empty() {
-        return Ok((BestExtractor::None, selected_output_path));
+        return Ok((BestExtractor::None, selected_output_path, false));
     }
 
     let result = if best_results.len() == 1 {
@@ -145,12 +161,22 @@ pub fn main(args: args::Args) -> Result<(BestExtractor, PathBuf), Fw2tarError> {
             "fw2tar: comparing {} candidate archives to pick the best extraction",
             best_results.len()
         );
-        best_results.sort_by_key(|res| Reverse((res.file_node_count, res.extractor == "unblob")));
+        best_results.sort_by_key(|res| rank(res));
         BestExtractor::Best(best_results[0].extractor)
     };
 
     let best_result = best_results[0];
     let winning_extractor = best_result.extractor;
+    let timed_out = best_result.timed_out;
+
+    for res in &best_results[1..] {
+        if res.timed_out && res.file_node_count > best_result.file_node_count {
+            eprintln!(
+                "fw2tar: {} ran out of time but had found more ({} entries, {winning_extractor} {}); try a higher --timeout",
+                res.extractor, res.file_node_count, best_result.file_node_count
+            );
+        }
+    }
 
     // Copy (not rename) the winner to the stable `<base>.rootfs.tar.gz` name so
     // its per-candidate `<base>.<extractor>.<index>.tar.gz` archive stays in
@@ -215,10 +241,15 @@ pub fn main(args: args::Args) -> Result<(BestExtractor, PathBuf), Fw2tarError> {
 
     // The per-candidate `<base>.<extractor>.<index>.tar.gz` archives are part of
     // the output contract and are deliberately kept. Only the per-extractor logs
-    // are intermediate scratch to sweep up on success.
-    cleanup_extractor_logs(&extractors, &output, args.loud);
+    // are intermediate scratch to sweep up on success. The winner's log stays if
+    // files may be missing: it says what went wrong.
+    let finished: Vec<_> = extractors
+        .into_iter()
+        .filter(|name| primary_manifest.incomplete.is_empty() || name != winning_extractor)
+        .collect();
+    cleanup_extractor_logs(&finished, &output, args.loud);
 
-    Ok((result, selected_output_path))
+    Ok((result, selected_output_path, timed_out))
 }
 
 /// Remove the per-extractor `<base>.<extractor>.log` files left next to the
@@ -276,6 +307,51 @@ fn write_manifest_sidecar(manifest: &Manifest, output: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn candidate(extractor: &'static str, entries: usize) -> ExtractionResult {
+        let input = Metadata {
+            input_hash: String::new(),
+            file: String::new(),
+            fw2tar_command: Vec::new(),
+        };
+        ExtractionResult {
+            extractor,
+            index: 0,
+            size: 0,
+            num_files: 0,
+            primary: true,
+            archive_hash: String::new(),
+            file_node_count: entries,
+            path: PathBuf::new(),
+            timed_out: false,
+            manifest: Manifest::new(input, extractor, Vec::new()),
+        }
+    }
+
+    #[test]
+    fn a_finished_extraction_beats_one_that_ran_out_of_time() {
+        let best = |mut candidates: Vec<ExtractionResult>| {
+            candidates.sort_by_key(|res| rank(res));
+            candidates[0].extractor
+        };
+
+        assert_eq!(
+            best(vec![candidate("binwalk", 9), candidate("unblob", 8)]),
+            "binwalk"
+        );
+        assert_eq!(
+            best(vec![candidate("binwalk", 9), candidate("unblob", 9)]),
+            "unblob"
+        );
+
+        let mut stopped = candidate("binwalk", 9);
+        stopped.timed_out = true;
+        assert_eq!(best(vec![stopped, candidate("unblob", 8)]), "unblob");
+
+        let mut failed = candidate("unblob", 9);
+        failed.manifest.incomplete = vec!["tool exited with code 1".into()];
+        assert_eq!(best(vec![failed, candidate("binwalk", 9)]), "binwalk");
+    }
 
     #[test]
     fn default_output_base_strips_single_extension() {

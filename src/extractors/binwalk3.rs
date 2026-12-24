@@ -1,4 +1,4 @@
-use super::{ExtractError, Extractor};
+use super::{ExtractError, Extraction, Extractor};
 use std::path::Path;
 use std::process::Command;
 
@@ -15,7 +15,7 @@ impl Extractor for Binwalk3Extractor {
         extract_dir: &Path,
         log_file: &Path,
         verbose: bool,
-    ) -> Result<(), ExtractError> {
+    ) -> Result<Extraction, ExtractError> {
         // TODO: reimplement using binwalk Rust API? Currently a lot of logic in
         //       binwalk 3.1's main.rs I'd need to reimplement...
         let output = Command::new("binwalk")
@@ -26,8 +26,12 @@ impl Extractor for Binwalk3Extractor {
             .arg(in_file)
             .arg("-C")
             .arg(extract_dir)
-            .output()?;
+            .output()
+            .map_err(ExtractError::Start)?;
 
-        self.cmd_output_to_result(output, false, verbose)
+        self.cmd_output_to_result(output, false, verbose)?;
+
+        // binwalk does not say when a tool it ran failed.
+        Ok(Extraction::default())
     }
 }
