@@ -25,7 +25,7 @@ mod identify;
 mod scan;
 mod unpack;
 
-use scan::{BootArgs, Context, FoundKernel, Scanner};
+use scan::{BootArgs, Context, FoundKernel, Scanner, ONLY_BUILT_IN};
 
 /// Bump only for an incompatible change. Readers ignore fields they do not know.
 pub const FORMAT_VERSION: u32 = 1;
@@ -463,6 +463,10 @@ fn describe(scanner: Scanner, input: &Metadata, modules: RootfsModules) -> (Inde
         files.push((file, tree.data.clone()));
     }
 
+    let one_board = device_trees
+        .windows(2)
+        .all(|pair| is_same_board(&pair[0], &pair[1]));
+
     let mut kernels: Vec<(Kernel, FoundKernel)> = Vec::new();
     for mut found in scanner.kernels {
         let banner = identify::banner(&found.data).map(|(_, line)| line);
@@ -503,6 +507,20 @@ fn describe(scanner: Scanner, input: &Metadata, modules: RootfsModules) -> (Inde
                 args,
                 source: "CONFIG_CMDLINE",
             });
+        }
+        // A tree inside the kernel can be a default for when the boot loader passes
+        // none, so it does not count if there are others to pass.
+        if found.trees.len() > 1 {
+            if let Some((_, why)) = found.selected.take_if(|(_, why)| why == ONLY_BUILT_IN) {
+                evidence.push(format!("device tree: {why}, but others came with it"));
+            }
+        }
+        // It may be a tree of the boot loader's own, so it is not selected.
+        if found.trees.is_empty() && !scanner.trees.is_empty() && one_board {
+            let why = "not with the kernel, but all trees in the firmware are for one board";
+            evidence.push(format!("device tree: {why}"));
+            let trees = scanner.trees.iter();
+            found.trees = trees.map(|t| (t.data.clone(), why.into())).collect();
         }
         let dtb_selected = found.selected.as_ref().and_then(|(data, why)| {
             evidence.push(format!("device tree: {why}"));
@@ -616,6 +634,11 @@ fn describe(scanner: Scanner, input: &Metadata, modules: RootfsModules) -> (Inde
         search_cut_short: scanner.gave_up,
     };
     (index, files)
+}
+
+fn is_same_board(a: &DeviceTree, b: &DeviceTree) -> bool {
+    a.model.is_some() && a.model == b.model
+        || a.compatible.first().is_some() && a.compatible.first() == b.compatible.first()
 }
 
 /// The kernel that goes with the root filesystem, unless there is doubt.
@@ -917,6 +940,29 @@ mod tests {
         assert_eq!(kernel.version.as_deref(), Some("5.10.176"));
         assert_eq!(kernel.dtbs, ["dtb/0.dtb", "dtb/1.dtb"]);
         assert_eq!(kernel.dtb_selected, None);
+
+        // Nor is the one inside the kernel the right one then.
+        let with_default = [fake_kernel("5.10.176"), board("example,default")].concat();
+        let extracted: &[(&str, &[u8])] = &[("boot/Image", &with_default), ("boot/one.dtb", &one)];
+        let found = search(b"nothing", extracted, &[]);
+        let kernel = &found.index.kernels[0];
+        assert_eq!(kernel.dtbs.len(), 2);
+        assert_eq!(kernel.dtb_selected, None);
+    }
+
+    #[test]
+    fn a_tree_away_from_the_kernel() {
+        let kernel = uimage(&lzma(&fake_kernel("5.10.176")), 0x8000, 3);
+        let (one, two) = (board("example,one"), board("example,two"));
+        let gap = vec![0xff; 4096];
+        let found = search(&[&one[..], &gap, &kernel].concat(), &[], &[]);
+        assert_eq!(found.index.kernels[0].dtbs, ["dtb/0.dtb"]);
+        assert_eq!(found.index.kernels[0].dtb_selected, None);
+
+        // There is no telling which of two boards it is.
+        let found = search(&[&one[..], &two, &gap, &kernel].concat(), &[], &[]);
+        assert_eq!(found.index.device_trees.len(), 2);
+        assert!(found.index.kernels[0].dtbs.is_empty());
     }
 
     #[test]

@@ -164,7 +164,7 @@ pub mod tests {
         build(&Spec(
             "",
             vec![
-                ("model", b"Example board\0".to_vec()),
+                ("model", format!("Board {compatible}\0").into_bytes()),
                 ("compatible", format!("{compatible}\0").into_bytes()),
             ],
             vec![Spec(

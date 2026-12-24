@@ -75,8 +75,8 @@ Each kernel has:
 | `kallsyms` | Whether it has a compressed symbol table |
 | `config` | Path of the build configuration |
 | `bootargs` | A list of `args` and `source`: the Android header, `CONFIG_CMDLINE`, or the selected device tree |
-| `dtbs` | The device trees that came with it: inside it, behind it, in the same FIT image, or next to it in a boot partition |
-| `dtb_selected` | The one in use: the FIT default, one appended to it, or the only one inside it |
+| `dtbs` | The device trees that came with it: inside it, behind it, in the same FIT image, or next to it in a boot partition. If there are none, all trees in the firmware, provided that they are for one board |
+| `dtb_selected` | The one in use: the FIT default, one appended to it, or the only one inside it if no others came with it |
 | `matches_rootfs` | `yes` if it takes the modules in the root filesystem, `no` if those are for another version, `unknown` if there are none |
 | `found_in` | Every place it was found: `firmware` or the extractor, the path, and the offsets of the layers |
 | `evidence` | How the values above were determined, in words |

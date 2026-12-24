@@ -87,6 +87,9 @@ impl Context {
     }
 }
 
+/// Why a tree was selected, unless others came with the kernel.
+pub const ONLY_BUILT_IN: &str = "the only tree inside the kernel";
+
 /// A kernel as found, before it is compared with the others.
 #[derive(Debug, Clone)]
 pub struct FoundKernel {
@@ -243,7 +246,7 @@ impl Scanner {
         }
         let mut selected = ctx.selected;
         if let (None, [only]) = (&selected, built_in.as_slice()) {
-            selected = Some((only.clone(), "the only tree inside the kernel".into()));
+            selected = Some((only.clone(), ONLY_BUILT_IN.into()));
         }
         trees.extend(
             built_in

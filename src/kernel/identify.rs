@@ -162,7 +162,7 @@ pub fn machine(data: &[u8]) -> Option<Machine> {
     counts.sort_by_key(|(count, ..)| std::cmp::Reverse(*count));
     let (count, arch, endian) = counts[0];
     if count < 200 || count < 10 * counts[1].0 {
-        return None;
+        return arc_by_returns(data).or_else(|| by_config(data));
     }
     let wide =
         arch == "arm64" || arch == "mips" && wide_moves[usize::from(endian == "big")] > count / 2;
@@ -171,6 +171,59 @@ pub fn machine(data: &[u8]) -> Option<Machine> {
         bits: if wide { 64 } else { 32 },
         endian,
         evidence: format!("{count} function return instructions"),
+    })
+}
+
+/// ARC has 16-bit instructions, so its "j_s [blink]" also turns up by chance: once in
+/// 65536 half words. A kernel has a function return far more often than that.
+fn arc_by_returns(data: &[u8]) -> Option<Machine> {
+    let count = |code: [u8; 2]| data.chunks_exact(2).filter(|&half| half == code).count();
+    let (little, big) = (count([0xe0, 0x7e]), count([0x7e, 0xe0]));
+    let (count, endian) = if little > big {
+        (little, "little")
+    } else {
+        (big, "big")
+    };
+    let by_chance = data.len() / 2 / 65536;
+    (count > 1000 && count > 20 * by_chance && count > 10 * little.min(big)).then(|| Machine {
+        arch: "arc",
+        bits: 32,
+        endian,
+        evidence: format!("{count} function return instructions"),
+    })
+}
+
+/// What the kernel was configured for, if it has its build configuration.
+fn by_config(data: &[u8]) -> Option<Machine> {
+    let config = config(data)?;
+    let config = String::from_utf8_lossy(&config);
+    let is_set = |option: &str| {
+        config
+            .lines()
+            .any(|line| line.strip_suffix("=y") == Some(option))
+    };
+    let arch = [
+        ("CONFIG_ARC", "arc"),
+        ("CONFIG_ARM", "arm"),
+        ("CONFIG_ARM64", "arm64"),
+        ("CONFIG_LOONGARCH", "loongarch"),
+        ("CONFIG_M68K", "m68k"),
+        ("CONFIG_MIPS", "mips"),
+        ("CONFIG_PPC", "powerpc"),
+        ("CONFIG_RISCV", "riscv"),
+        ("CONFIG_SUPERH", "sh"),
+        ("CONFIG_X86", "x86"),
+        ("CONFIG_XTENSA", "xtensa"),
+    ];
+    let (_, arch) = arch.into_iter().find(|(option, _)| is_set(option))?;
+    let big = is_set("CONFIG_CPU_BIG_ENDIAN")
+        || matches!(arch, "m68k") // has no option for it
+        || arch == "powerpc" && !is_set("CONFIG_CPU_LITTLE_ENDIAN");
+    Some(Machine {
+        arch,
+        bits: if is_set("CONFIG_64BIT") { 64 } else { 32 },
+        endian: if big { "big" } else { "little" },
+        evidence: "the build configuration inside the kernel".into(),
     })
 }
 
@@ -265,6 +318,7 @@ pub fn config_string(config: &[u8], option: &str) -> Option<String> {
 
 #[cfg(test)]
 pub mod tests {
+    use super::super::unpack::tests::pack;
     use super::*;
 
     pub const BANNER: &str =
@@ -307,6 +361,29 @@ pub mod tests {
         let found = machine(&fake_kernel("4.4.1")).unwrap();
         assert_eq!((found.arch, found.bits, found.endian), ("mips", 32, "big"));
         assert_eq!(machine(&vec![0; MIN_SIZE]), None);
+    }
+
+    #[test]
+    fn machine_from_half_words() {
+        // Two in 1000 half words of other values.
+        let block = [vec![0x21, 0x43].repeat(498), vec![0xe0, 0x7e].repeat(2)].concat();
+        let found = machine(&block.repeat(1000)).unwrap();
+        assert_eq!(
+            (found.arch, found.bits, found.endian),
+            ("arc", 32, "little")
+        );
+        // As few as chance gives.
+        let block = [vec![0x21, 0x43].repeat(65535), vec![0xe0, 0x7e]].concat();
+        assert_eq!(machine(&block.repeat(50)), None);
+    }
+
+    #[test]
+    fn machine_from_the_configuration() {
+        let config = b"CONFIG_ARM=y\nCONFIG_CPU_BIG_ENDIAN=y\n# CONFIG_64BIT is not set\n";
+        let packed = pack("gzip", &["-c"], config).unwrap();
+        let kernel = [b"kernel IKCFG_ST".as_slice(), &packed].concat();
+        let found = machine(&kernel).unwrap();
+        assert_eq!((found.arch, found.bits, found.endian), ("arm", 32, "big"));
     }
 
     #[test]
