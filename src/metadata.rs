@@ -59,6 +59,16 @@ pub struct Manifest {
     /// the strip non-lossy.
     pub devices: Vec<RemovedDevice>,
 
+    /// Directories that were left out of the archive because the extractor made
+    /// them, e.g. "/lib/fw.gz_extract" next to "/lib/fw.gz".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extractor_dirs: Vec<String>,
+
+    /// Why the archive may be missing files, e.g. "jefferson exited with code 1".
+    /// Absent when the extractor reported no problem with this filesystem.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incomplete: Vec<String>,
+
     /// Secondary root-like filesystems this run produced from the *same*
     /// (winning) extractor, populated only on the primary's manifest when
     /// `--primary-limit` is raised above 1. Empty for the common single-rootfs
@@ -78,6 +88,8 @@ impl Manifest {
             input,
             extractor: extractor.to_string(),
             devices,
+            extractor_dirs: Vec::new(),
+            incomplete: Vec::new(),
             secondary_filesystems: Vec::new(),
         }
     }

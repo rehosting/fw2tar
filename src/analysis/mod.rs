@@ -10,8 +10,9 @@ use thiserror::Error;
 pub mod directory_executables;
 pub mod find_linux_filesystems;
 
-use crate::archive::tar_fs;
+use crate::archive::{tar_fs, unlock_dirs};
 use crate::extractors::{ExtractError, Extractor};
+use crate::kernel::{self, RootfsModules, Search};
 use crate::metadata::{Manifest, Metadata};
 use find_linux_filesystems::find_linux_filesystems;
 
@@ -25,10 +26,14 @@ pub struct ExtractionResult {
     pub archive_hash: String,
     pub file_node_count: usize,
     pub path: PathBuf,
+    /// The extractor was stopped by `--timeout`.
+    pub timed_out: bool,
     /// The manifest embedded in this archive's trailer (input metadata,
     /// extractor, stripped device nodes). Re-emitted as the sidecar for the
     /// winning result.
     pub manifest: Manifest,
+    /// Read only when looking for the kernel.
+    pub modules: RootfsModules,
 }
 
 #[derive(Error, Debug)]
@@ -58,6 +63,7 @@ pub fn extract_and_process(
     primary_limit: usize,
     results: &Mutex<Vec<ExtractionResult>>,
     metadata: &Metadata,
+    kernel_search: Option<&Mutex<Search>>,
 ) -> Result<(), ExtractProcessError> {
     let extractor_name = extractor.name();
 
@@ -75,23 +81,38 @@ pub fn extract_and_process(
 
     let start_time = Instant::now();
 
-    extractor
+    let extraction = extractor
         .extract(in_file, extract_dir, &log_file, verbose)
         .map_err(ExtractProcessError::ExtractFail)?;
 
     let elapsed = start_time.elapsed().as_secs_f32();
     log::info!("{extractor_name} took {elapsed:.2} seconds");
 
+    let dir_modes = unlock_dirs(extract_dir);
+
+    let ended = if extraction.timed_out {
+        "ran out of time (see --timeout)"
+    } else {
+        "finished"
+    };
+
     let rootfs_choices = find_linux_filesystems(extract_dir, None, extractor_name);
 
+    if let Some(search) = kernel_search {
+        let roots: Vec<_> = rootfs_choices.iter().map(|fs| fs.path.clone()).collect();
+        kernel::attempt(search, |search| {
+            search.extraction(extract_dir, extractor_name, &roots)
+        });
+    }
+
     if rootfs_choices.is_empty() {
-        eprintln!("fw2tar:   {extractor_name} finished in {elapsed:.1}s — no Linux filesystem found");
+        eprintln!("fw2tar:   {extractor_name} {ended} in {elapsed:.1}s — no Linux filesystem found");
         log::error!("No Linux filesystems found extracting {in_file:?} with {extractor_name}");
         return Err(ExtractProcessError::FailToFind);
     }
 
     eprintln!(
-        "fw2tar:   {extractor_name} finished in {elapsed:.1}s — found {n} candidate filesystem(s)",
+        "fw2tar:   {extractor_name} {ended} in {elapsed:.1}s — found {n} candidate filesystem(s)",
         n = rootfs_choices.len()
     );
 
@@ -110,7 +131,14 @@ pub fn extract_and_process(
             out_file_base.with_file_name(format!("{}.{extractor_name}.{i}.tar.gz", file_name))
         };
 
-        let (file_node_count, manifest) = tar_fs(&fs.path, &tar_path, metadata, extractor_name)
+        let incomplete = extraction.problems_with(&fs.path);
+        for problem in &incomplete {
+            eprintln!("fw2tar:   {extractor_name}: files may be missing: {problem}");
+        }
+
+        let mut manifest = Manifest::new(metadata.clone(), extractor_name, Vec::new());
+        manifest.incomplete = incomplete;
+        let (file_node_count, manifest) = tar_fs(&fs.path, &tar_path, manifest, &dir_modes)
             .map_err(ExtractProcessError::TarFail)?;
         let archive_hash = sha1_file(&tar_path).map_err(ExtractProcessError::HashFail)?;
 
@@ -123,7 +151,12 @@ pub fn extract_and_process(
             archive_hash,
             file_node_count,
             path: tar_path,
+            timed_out: extraction.timed_out,
             manifest,
+            modules: match kernel_search {
+                Some(_) => RootfsModules::read(&fs.path),
+                None => RootfsModules::default(),
+            },
         });
     }
 

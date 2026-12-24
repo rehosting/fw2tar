@@ -3,7 +3,7 @@
 
 Two modes:
   * golden (default): every expected entry must be present with the right type,
-    mode (incl. suid/sgid/sticky), and symlink target. Any mismatch fails.
+    mode (incl. suid/sgid/sticky), owner, and symlink target. Any mismatch fails.
   * known-bug (--expect-bug): the fixture currently exercises a real bug, so
     mismatches are EXPECTED (reported as XFAIL, exit 0). If everything matches
     instead, that's an XPASS (exit 3) — the bug got fixed and the fixture should
@@ -102,6 +102,12 @@ def compare(
                 problems.append(
                     f"{disp}: mode {act_mode:#o} != expected {exp_mode:#o}"
                 )
+        if exp["type"] == "file" and act["size"] != exp["size"]:
+            problems.append(f"{disp}: size {act['size']} != expected {exp['size']}")
+        # Contract: an archive has the owner the source filesystem has.
+        want, got = ((e.get("uid", 0), e.get("gid", 0)) for e in (exp, act))
+        if want != got:
+            problems.append(f"{disp}: owner {got[0]}:{got[1]} != expected {want[0]}:{want[1]}")
     if strict_extras:
         for extra in find_extras(expected, actual):
             problems.append(f"{extra}: UNEXPECTED extra entry (cruft?)")
