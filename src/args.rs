@@ -35,7 +35,7 @@ pub struct Args {
     #[arg(long)]
     pub wrapper_help: bool,
 
-    /// Timeout for extractors, measured in seconds
+    /// Time limit for the binwalk extractor, in seconds. The other extractors have none.
     #[arg(long, default_value_t = 20)]
     pub timeout: u64,
 }

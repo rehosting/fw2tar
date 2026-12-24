@@ -22,7 +22,16 @@ for each entry:
 | **setuid / setgid / sticky** bits | `4755`, `2755`, `1777`, … | `f430f092` "Preserve suid/sgid/sticky bits" |
 | Symlinks — **relative and absolute** | absolute links kept verbatim | `6f0ba150` "Allow absolute symlinks" |
 | Executable bit (drives rootfs detection) | `find_linux_filesystems` counts these | — |
-| Ownership (uid/gid) | preserved where the source carries it | UBI/yaffs patches `9fb1a7a7`, `f4b92c90` |
+| Ownership (uid/gid) | preserved where the source carries it and the extractor restores it; `0:0` when fw2tar runs without fakeroot or root | UBI/yaffs patches `9fb1a7a7`, `f4b92c90` |
+| Names | kept byte for byte, also when they are not UTF-8 | cpio, ext and jffs2 handlers, jefferson patch |
+
+Only what an extractor made is left out: a directory unpacked next to its source
+file, and what binwalk v2 carves into its own output directory. Firmware files that
+merely have such a name are kept. The manifest lists the former as `extractor_dirs`.
+
+An archive that may be missing files says why under `incomplete` in the manifest.
+fw2tar exits with 3 if that is because of `--timeout` and no extractor finished; it
+prints a warning and exits with 0 if a tool failed part way.
 
 Device nodes are intentionally **stripped** (an unprivileged tar can't `mknod`); see
 issue #53 for the open question of making that non-lossy.
@@ -61,52 +70,58 @@ formats, so they're characterized too:
 | ar, arc, arj, cab, rar, dmg, stuffit | `unar` / `7z` | varies; rare in Linux firmware | (not built) | not characterized |
 | vendor wrappers (dlink, netgear, qnap, xiaomi, engeniustech, hp, instar) | custom | firmware-specific | — (need real firmware) | nightly only |
 
-## Current characterized behavior (2026-06-22)
+## Current characterized behavior (2026-12-22)
 
 Measured by `tests/behavior/run.sh`, using one canonical synthetic rootfs
 (`build_rootfs.py`) packed into each filesystem image and extracted with **every
 extractor**. This is the gated matrix (`run_in_container.sh`):
 
 ```
-fixture    unblob       binwalk      binwalkv3
-squashfs   ok           ok           ok
-cramfs     ok           ok           diff:6
-ubifs      ok           ok           none
-jffs2      ok           diff:3       diff:3
-ext2       ok           none         none
-ext3       ok           none         none
-ext4       ok           none         none
-romfs      none         none         diff:23
-yaffs      skip         skip         skip
-iso9660    diff:6       diff:6       none
-fat        none         none         none
-cpio       ok           ok           diff:6
-tar        ok           ok           ok
-zip        diff:6       diff:4       diff:6
-squashfs_in_ext4 ok     none         ok
-ext4_in_tar      ok     none         none
+fixture          unblob       binwalk      binwalkv3
+squashfs         ok           ok           ok
+cramfs           diff:1       diff:1       diff:10
+ubifs            diff:1       diff:1       none
+jffs2            diff:4       diff:7       diff:7
+ext2             diff:1       none         none
+ext3             diff:1       none         none
+ext4             diff:1       none         none
+romfs            none         none         diff:27
+yaffs            skip         skip         skip
+iso9660          diff:9       diff:10      none
+fat              none         none         none
+cpio             diff:4       ok           diff:10
+tar              ok           ok           ok
+zip              diff:9       diff:8       diff:10
+squashfs_in_ext4 ok           none         ok
+ext4_in_tar      diff:1       none         none
 ```
 
 `ok` = full fidelity · `diff:N` = rootfs produced but N metadata mismatches ·
 `none` = no rootfs produced · `skip` = fixture image not built (no builder).
 Each `diff:N` count is **pinned** by the gate (see "Gate", below).
 
+The counts include owners since 2026-12-22. Four entries of the canonical rootfs are not
+root's: an extractor that restores no owners (unblob's cpio handler, jefferson, `7z`,
+binwalk v3's own extractors) adds 4, and one that only loses a symlink's owner (debugfs,
+ubireader) adds 1. cramfs also adds 1, because it stores 8-bit gids. "Full fidelity"
+below is about modes and symlinks.
+
 ### Cross-extractor findings
 
 - **squashfs** is the only type all three extractors handle perfectly.
 - **cramfs and ubifs**: full fidelity under unblob *and* binwalk. binwalkv3 now
-  extracts cramfs but loses metadata (`diff:6`), and still doesn't extract ubifs
+  extracts cramfs but loses metadata (`diff:10`), and still doesn't extract ubifs
   at all (`none`).
 - **ext2/3/4**: **only unblob** produces a rootfs, now at full fidelity — `debugfs
   rdump` drops setuid/setgid/sticky, but unblob's extfs handler re-reads the inode
   modes from the image and re-applies them (rehosting/unblob#8). binwalk/binwalkv3
   produce nothing detectable.
 - **romfs**: the mirror image — **only binwalkv3** produces a rootfs (with heavy perm
-  loss, `diff:23`); unblob and binwalk produce nothing.
+  loss, `diff:27`); unblob and binwalk produce nothing.
 - **jffs2**: `jefferson` (the shared extractor) loses 3 directory modes, but unblob's
   jffs2 handler now re-applies them post-extraction (rehosting/unblob#5), so
   unblob is full-fidelity; binwalk/binwalkv3 call jefferson directly and still
-  show `diff:3`.
+  show 3 more mismatches than unblob.
 - **tar** is preserved perfectly by all three extractors.
 - **cpio**: unblob and binwalk are both perfect. unblob's own cpio extractor used
   to drop a bit on sticky directories (`opt/sticky 1777 → 1755`); fixed upstream in
@@ -150,7 +165,7 @@ across all types.
   restrictive dirs like `var 0700 → 755`). Discovered by the harness (#54); unblob's
   jffs2 handler now re-applies the source directory modes after jefferson runs
   (rehosting/unblob#5), so **unblob is full-fidelity**. binwalk/binwalkv3 invoke
-  jefferson directly and still exhibit the loss (`diff:3`).
+  jefferson directly and still exhibit the loss.
 
 - **7z-extracted filesystems (fat, ntfs) lose unix metadata wholesale.** `7z`
   does not restore unix perms; symlinks come out as empty files and exec
@@ -162,7 +177,7 @@ across all types.
 - **iso9660 now extracts as a rootfs (diff).** Unlike fat/ntfs, the iso9660 path
   restores Rock Ridge base modes + exec bits, so the tree *is* recognized as a rootfs
   (like zip); only the special bits (`busybox 4755→755`, sgid/sticky) and some symlinks
-  (`usr/bin/sh` comes out as a file; absolute targets rewritten) are lost. Encoded as
+  (`usr/bin/sh` comes out as a file; binwalk also rewrites absolute targets) are lost. Encoded as
   `diff` for unblob/binwalk; binwalkv3 still produces no rootfs.
 
 - **romfs (`RomfsExtractor`) loses execute bits.** Symlinks survive with correct targets,
@@ -220,19 +235,23 @@ hand-maintained lists that had drifted. They are now a **single shared
 `is_extraction_artifact`** (in `archive.rs`, used by both), covering every
 convention observed across the extractors:
 
-| convention | extractor | match |
+| convention | extractor | left out when |
 |---|---|---|
-| `<name>_extract` | unblob | suffix `_extract` |
-| `<name>.uncompressed` / `.unknown` | unblob carve chunks | suffix |
-| `<name>.extracted` (+ nested `0/`, `decompressed.bin`) | binwalk v3 | suffix `.extracted` |
-| `squashfs-root`, `squashfs-root-0` | binwalk | prefix `squashfs-root` |
-| `cpio-root` | binwalk | prefix `cpio-root` |
-| `0.tar`, `0.tar.gz` | binwalk | prefix `0.tar` |
+| `<name>_extract` | unblob | a directory with `<name>` beside it |
+| `<name>.extracted`, `_<name>.extracted` | binwalk v3, v2 | a directory with `<name>` beside it |
+| `squashfs-root*`, `cpio-root*`, `0.tar*` | binwalk v2 | at the top of its own `_*.extracted` output |
 
 All three extractors are now clean on both `squashfs` and `ext4` carriers
 (binwalk/binwalkv3 produce no ext rootfs, so those cells are reported, not gated).
 Enumerated empirically by running each extractor directly and confirming every
 recursion-dir name it emits matches a rule above.
+
+### Busy-machine gate (binwalk v3)
+
+binwalk 3.1.0 as released can exit with 0 before it has looked at the input, or before it
+has looked at what it extracted, if its threads have to wait for a CPU. The flake patches
+that (`nix/patches/binwalk3-wait-for-results.patch`). The gate runs binwalk v3 60 times,
+six at a time on one CPU, and every run must have analysed the same number of files.
 
 ### Caveats / gaps
 

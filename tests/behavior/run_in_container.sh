@@ -56,24 +56,27 @@ FIXTURES=(
 # extracts cramfs/cpio where the older build produced no rootfs). 2026-06-23:
 # unblob/binwalk now extract an iso9660 rootfs (Rock Ridge drops suid/sgid/sticky
 # + some symlinks); pinned exact mismatch counts for every known-bug cell.
+# 2026-12-22: owners are checked. +4 where the extractor restores none (unblob's cpio
+# handler, jefferson, 7z, binwalk v3's own extractors), +1 where only a symlink's is
+# lost (debugfs, ubireader) or cut to the format's 8-bit gid (cramfs).
 declare -A EXPECT=(
     [squashfs/unblob]=ok    [squashfs/binwalk]=ok    [squashfs/binwalkv3]=ok
-    [cramfs/unblob]=ok      [cramfs/binwalk]=ok      [cramfs/binwalkv3]=diff:6
-    [ubifs/unblob]=ok       [ubifs/binwalk]=ok       [ubifs/binwalkv3]=none
-    [jffs2/unblob]=ok       [jffs2/binwalk]=diff:3   [jffs2/binwalkv3]=diff:3
-    [ext2/unblob]=ok        [ext2/binwalk]=none      [ext2/binwalkv3]=none
-    [ext3/unblob]=ok        [ext3/binwalk]=none      [ext3/binwalkv3]=none
-    [ext4/unblob]=ok        [ext4/binwalk]=none      [ext4/binwalkv3]=none
-    [romfs/unblob]=none     [romfs/binwalk]=none     [romfs/binwalkv3]=diff:23
-    [iso9660/unblob]=diff:6 [iso9660/binwalk]=diff:6 [iso9660/binwalkv3]=none
+    [cramfs/unblob]=diff:1      [cramfs/binwalk]=diff:1      [cramfs/binwalkv3]=diff:10
+    [ubifs/unblob]=diff:1       [ubifs/binwalk]=diff:1       [ubifs/binwalkv3]=none
+    [jffs2/unblob]=diff:4   [jffs2/binwalk]=diff:7   [jffs2/binwalkv3]=diff:7
+    [ext2/unblob]=diff:1    [ext2/binwalk]=none      [ext2/binwalkv3]=none
+    [ext3/unblob]=diff:1    [ext3/binwalk]=none      [ext3/binwalkv3]=none
+    [ext4/unblob]=diff:1    [ext4/binwalk]=none      [ext4/binwalkv3]=none
+    [romfs/unblob]=none     [romfs/binwalk]=none     [romfs/binwalkv3]=diff:27
+    [iso9660/unblob]=diff:9 [iso9660/binwalk]=diff:10 [iso9660/binwalkv3]=none
     [fat/unblob]=none       [fat/binwalk]=none       [fat/binwalkv3]=none
-    [cpio/unblob]=ok        [cpio/binwalk]=ok        [cpio/binwalkv3]=diff:6
+    [cpio/unblob]=diff:4    [cpio/binwalk]=ok        [cpio/binwalkv3]=diff:10
     [tar/unblob]=ok         [tar/binwalk]=ok         [tar/binwalkv3]=ok
-    [zip/unblob]=diff:6     [zip/binwalk]=diff:4     [zip/binwalkv3]=diff:6
+    [zip/unblob]=diff:9     [zip/binwalk]=diff:8     [zip/binwalkv3]=diff:10
     # nested fixtures (baselined 2026-06-28): the inner rootfs must be selected
     # through the outer container with full fidelity for unblob.
     [squashfs_in_ext4/unblob]=ok  [squashfs_in_ext4/binwalk]=none [squashfs_in_ext4/binwalkv3]=ok
-    [ext4_in_tar/unblob]=ok       [ext4_in_tar/binwalk]=none      [ext4_in_tar/binwalkv3]=none
+    [ext4_in_tar/unblob]=diff:1   [ext4_in_tar/binwalk]=none      [ext4_in_tar/binwalkv3]=none
 )
 
 # Optional fixture subset (positional args). Empty => all fixtures.
@@ -96,8 +99,14 @@ EXPECTED="$WORK/expected.json"
 IMAGES="$WORK/images"
 mkdir -p "$WORK"
 
+# Building and packing share one fakeroot state, so that the images get the owners
+# that build_rootfs.py set.
+FAKEROOT_STATE="$WORK/fakeroot.state"
+: > "$FAKEROOT_STATE"
+as_root() { fakeroot -i "$FAKEROOT_STATE" -s "$FAKEROOT_STATE" -- "$@"; }
+
 echo "== building canonical rootfs and expectations =="
-"$BEHAVIOR/build_rootfs.py" "$ROOTFS_SRC" "$EXPECTED" || exit 1
+as_root "$BEHAVIOR/build_rootfs.py" "$ROOTFS_SRC" "$EXPECTED" || exit 1
 
 build_types=()
 for f in "${FIXTURES[@]}"; do
@@ -106,7 +115,7 @@ for f in "${FIXTURES[@]}"; do
     build_types+=("${type_for[$img]}")
 done
 echo "== building images: ${build_types[*]} =="
-"$BEHAVIOR/make_images.sh" "$ROOTFS_SRC" "$IMAGES" "${build_types[@]}" || exit 1
+as_root "$BEHAVIOR/make_images.sh" "$ROOTFS_SRC" "$IMAGES" "${build_types[@]}" || exit 1
 
 # Run one (fixture image, extractor) cell. Echoes the outcome category and, for a
 # 'diff', the mismatch count as "diff:N".
@@ -183,6 +192,11 @@ for key in "${!EXPECT[@]}"; do
     fi
 done
 
+# The mismatches a cell has anyway; anything above that is cruft.
+known_mismatches() {
+    case "${EXPECT[$1]}" in diff:*) echo "${EXPECT[$1]#diff:}" ;; *) echo 0 ;; esac
+}
+
 # ---- no-cruft gate ----
 # A correct fw2tar output is ONLY the real rootfs: no extractor scaffolding
 # (unblob's `*.extracted` wrappers, `<offset>-<offset>` chunk dirs, leftover
@@ -203,7 +217,7 @@ for cell in "${NOCRUFT_CELLS[@]}"; do
     fi
     n="$("$BEHAVIOR/check_behavior.py" --tar "$rootfs" --expected "$EXPECTED" \
           --name "$name" --strict-extras --report 2>"$WORK/${name}_${extractor}.cruft")"
-    if [ "$n" = "0" ]; then
+    if [ "$n" = "$(known_mismatches "$cell")" ]; then
         echo -e "${GREEN}no-cruft $cell: clean${END}"
     else
         echo -e "${RED}NO-CRUFT $cell: $n unexpected/mismatched entr(y/ies)${END}"
@@ -226,9 +240,9 @@ ART_EXPECTED="$WORK/expected_artifact.json"
 ART_IMAGES="$WORK/images_artifact"
 echo
 echo "== recursion-cruft gate (artifact embedded inside the rootfs) =="
-"$BEHAVIOR/build_rootfs.py" --embed-artifact "$ART_SRC" "$ART_EXPECTED" >/dev/null || exit 1
+as_root "$BEHAVIOR/build_rootfs.py" --embed-artifact "$ART_SRC" "$ART_EXPECTED" >/dev/null || exit 1
 mkdir -p "$ART_IMAGES"
-"$BEHAVIOR/make_images.sh" "$ART_SRC" "$ART_IMAGES" "${RECURSION_TYPES[@]}" >/dev/null || exit 1
+as_root "$BEHAVIOR/make_images.sh" "$ART_SRC" "$ART_IMAGES" "${RECURSION_TYPES[@]}" >/dev/null || exit 1
 for t in "${RECURSION_TYPES[@]}"; do
     img="$ART_IMAGES/rootfs.$t"
     [ -f "$img" ] || continue
@@ -244,7 +258,7 @@ for t in "${RECURSION_TYPES[@]}"; do
         n="$("$BEHAVIOR/check_behavior.py" --tar "$rootfs" --expected "$ART_EXPECTED" \
               --name "artifact_${t}_${e}" --strict-extras --report \
               2>"$WORK/artifact_${t}_${e}.cruft")"
-        if [ "$n" = "0" ]; then
+        if [ "$n" = "$(known_mismatches "$t/$e")" ]; then
             echo -e "${GREEN}recursion-cruft $t/$e: clean (artifact kept, recursion stripped)${END}"
         else
             echo -e "${RED}RECURSION-CRUFT $t/$e: $n leaked/mismatched entr(y/ies)${END}"
@@ -253,6 +267,76 @@ for t in "${RECURSION_TYPES[@]}"; do
         fi
     done
 done
+
+# ---- awkward-entries gate ----
+# Legal entries that used to be lost: names that look like extractor output, names
+# that are not UTF-8, files and directories nobody may read. The number is the
+# expected mismatch count, as in EXPECT.
+declare -A AWKWARD_EXPECT=(
+    [squashfs/unblob]=0 [squashfs/binwalk]=0 [squashfs/binwalkv3]=0
+    [ext4/unblob]=1
+    [jffs2/unblob]=4
+    [cpio/unblob]=4     [cpio/binwalk]=0
+    [tar/unblob]=0      [tar/binwalk]=0      [tar/binwalkv3]=0
+)
+AWK_SRC="$WORK/rootfs_awkward"
+AWK_EXPECTED="$WORK/expected_awkward.json"
+AWK_IMAGES="$WORK/images_awkward"
+echo
+echo "== awkward-entries gate =="
+as_root "$BEHAVIOR/build_rootfs.py" --awkward "$AWK_SRC" "$AWK_EXPECTED" >/dev/null || exit 1
+as_root "$BEHAVIOR/make_images.sh" "$AWK_SRC" "$AWK_IMAGES" squashfs ext4 jffs2 cpio tar >/dev/null || exit 1
+for t in squashfs ext4 jffs2 cpio tar; do
+    for e in "${EXTRACTORS[@]}"; do
+        cell="$t/$e"
+        [ -n "${AWKWARD_EXPECT[$cell]:-}" ] || continue
+        outdir="$WORK/out_awkward_${t}_${e}"; mkdir -p "$outdir"
+        fakeroot_fw2tar "$AWK_IMAGES/rootfs.$t" --output "$outdir/awk" --extractors "$e" \
+            --timeout 120 --force >"$WORK/awkward_${t}_${e}.log" 2>&1
+        n=none
+        if [ -f "$outdir/awk.rootfs.tar.gz" ]; then
+            n="$("$BEHAVIOR/check_behavior.py" --tar "$outdir/awk.rootfs.tar.gz" \
+                  --expected "$AWK_EXPECTED" --name "$cell" --strict-extras --report \
+                  2>"$WORK/awkward_${t}_${e}.diff")"
+        fi
+        if [ "$n" = "${AWKWARD_EXPECT[$cell]}" ]; then
+            echo -e "${GREEN}awkward $cell: $n mismatches, as expected${END}"
+        else
+            echo -e "${RED}AWKWARD $cell: expected ${AWKWARD_EXPECT[$cell]} mismatches, got $n${END}"
+            head -20 "$WORK/awkward_${t}_${e}.diff" 2>/dev/null
+            failures=$((failures+1))
+        fi
+    done
+done
+
+# ---- busy-machine gate ----
+# binwalk v3 as released could exit with 0 before it had looked at the input, or drop
+# what it had found, when its threads had to wait for a CPU. Put several on one CPU and
+# compare what each one logged: an entry for every file, so it must be the same each time.
+if want_fixture squashfs && [ -f "$IMAGES/rootfs.squashfs" ]; then
+    echo
+    echo "== busy-machine gate =="
+    busy="$WORK/busy"; mkdir -p "$busy"
+    cpu="$(taskset -cp $$)"; cpu="${cpu##*: }"; cpu="${cpu%%[-,]*}"  # the first allowed one
+    runs=60
+    seq "$runs" | xargs -P 6 -I{} taskset -c "$cpu" \
+        binwalk -eM -q --log "$busy/{}.log" -C "$busy/{}" "$IMAGES/rootfs.squashfs"
+    full=0; counts=()
+    for i in $(seq "$runs"); do
+        c="$(grep -c '"file_path"' "$busy/$i.log" 2>/dev/null)"
+        counts+=("${c:-0}")
+        [ "${c:-0}" -gt "$full" ] && full="$c"
+    done
+    short=0
+    for c in "${counts[@]}"; do [ "$c" -eq "$full" ] || short=$((short+1)); done
+    if [ "$full" -gt 1 ] && [ "$short" -eq 0 ]; then
+        echo -e "${GREEN}busy-machine squashfs/binwalkv3: $runs runs, $full files analysed in each${END}"
+    else
+        echo -e "${RED}BUSY-MACHINE squashfs/binwalkv3: $short of $runs runs stopped early (at most $full files analysed)${END}"
+        failures=$((failures+1))
+    fi
+    chmod -R u+rwX "$busy"; rm -rf "$busy"
+fi
 
 echo
 if [ "$failures" -eq 0 ]; then

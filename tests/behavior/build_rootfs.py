@@ -11,9 +11,8 @@ The tree is deliberately built to look like a real Linux rootfs so that fw2tar's
   - every KEY_DIR (bin etc lib usr var) plus the CRITICAL_FILES (bin/sh, etc/passwd)
   - well over the 10-executable minimum
 
-Run unprivileged. Modes (including suid/sgid/sticky) are set with chmod; ownership
-is whatever the building user has (the characterization focuses on MODES, which is
-where issue #52 bites).
+Run under fakeroot, and build the images in the same fakeroot session: modes
+(including suid/sgid/sticky) are set with chmod and owners with chown.
 """
 import argparse
 import gzip
@@ -51,6 +50,14 @@ FILES = [
     ("opt/sgid/tool", 0o2755, b"\x7fELF tool\n"),  # setgid binary
 ]
 
+# (path, uid, gid) for entries that do not belong to root.
+OWNERS = [
+    ("www/", 33, 33),
+    ("www/index.html", 1000, 50),
+    ("opt/sgid/tool", 0, 20),
+    ("abs_link", 1000, 1000),
+]
+
 # Plenty of executables so find_linux_filesystems selects this as a rootfs.
 for _i in range(12):
     FILES.append((f"usr/bin/prog{_i}", 0o755, b"\x7fELF\n"))
@@ -60,6 +67,22 @@ SYMLINKS = [
     ("rel_link", "bin/sh"),
     ("abs_link", "/bin/sh"),
     ("usr/bin/sh", "../../bin/sh"),
+]
+
+
+# Legal entries that extraction tends to lose: names that look like something an
+# extractor made, names that are not UTF-8 (two that differ only in that byte),
+# and files and directories that nobody may read. (path, mode, content)
+AWKWARD_DIRS = [("var/locked/", 0o000), ("usr/cpio-root-tools/", 0o755)]
+AWKWARD_FILES = [
+    ("usr/bin/cab_extract", 0o755, b"\x7fELF\n"),
+    ("etc/modules.unknown", 0o644, b"x\n"),
+    ("etc/squashfs-root.conf", 0o644, b"x\n"),
+    ("usr/cpio-root-tools/x", 0o644, b"x\n"),
+    (os.fsdecode(b"etc/caf\xe8"), 0o644, b"e8\n"),
+    (os.fsdecode(b"etc/caf\xe9"), 0o644, b"e9 \n"),
+    ("etc/noaccess", 0o000, b"secret\n"),
+    ("var/locked/f", 0o644, b"x\n"),
 ]
 
 
@@ -85,19 +108,20 @@ def _artifact_bytes() -> bytes:
     return gzip.compress(raw.getvalue(), mtime=0)
 
 
-def build(root: Path, embed_artifact: bool = False) -> dict:
+def build(root: Path, embed_artifact: bool = False, awkward: bool = False) -> dict:
     expected: dict = {}
+    dirs = DIRS + (AWKWARD_DIRS if awkward else [])
+    files = FILES + (AWKWARD_FILES if awkward else [])
 
     # Root dir: fw2tar forces the archive root to 0755 (see archive.rs).
     expected[""] = {"type": "directory", "mode": oct(0o755)}
 
-    for rel, mode in DIRS:
+    for rel, mode in dirs:
         p = root / rel
         p.mkdir(parents=True, exist_ok=True)
-        os.chmod(p, mode)
         expected[rel.rstrip("/")] = {"type": "directory", "mode": oct(mode)}
 
-    for rel, mode, data in FILES:
+    for rel, mode, data in files:
         p = root / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(data)
@@ -116,8 +140,15 @@ def build(root: Path, embed_artifact: bool = False) -> dict:
     # Re-apply the restrictive/special dir modes last: creating children under a
     # dir does not change its mode, but mkdir(parents=True) above may have created
     # ancestors with default modes — make the intent explicit.
-    for rel, mode in DIRS:
+    for rel, mode in dirs:
         os.chmod(root / rel, mode)
+
+    for entry in expected.values():
+        entry["uid"] = entry["gid"] = 0
+    for rel, uid, gid in OWNERS:
+        os.lchown(root / rel, uid, gid)
+        entry = expected[rel.rstrip("/")]
+        entry["uid"], entry["gid"] = uid, gid
 
     if embed_artifact:
         d = root / ARTIFACT_DIR
@@ -141,11 +172,13 @@ def main():
     ap.add_argument("--embed-artifact", action="store_true",
                     help="also embed an extractable .tar.gz inside the rootfs to "
                          "exercise the in-tree recursion-cruft strip")
+    ap.add_argument("--awkward", action="store_true",
+                    help="also add legal entries that extraction tends to lose")
     args = ap.parse_args()
 
     root = Path(args.rootfs_dir)
     root.mkdir(parents=True, exist_ok=True)
-    expected = build(root, embed_artifact=args.embed_artifact)
+    expected = build(root, embed_artifact=args.embed_artifact, awkward=args.awkward)
 
     Path(args.expected_json).write_text(json.dumps(expected, indent=2, sort_keys=True))
     print(f"built rootfs at {root} ({len(expected)} entries), expectations -> {args.expected_json}")
